@@ -1,23 +1,39 @@
 {
   "manifest_version": 3,
-  "name": "Mini Chrome Agent (学习原型)",
-  "version": "0.1.0",
-  "description": "极简原生浏览器控制扩展：不打开 F12、不申请 debugger 权限，通过本地 WebSocket 与 Python Agent 通信。",
+  "name": "JobDeliver · 求职助手",
+  "version": "1.0.0",
+  "icons": { "128": "icon.png" },
+  "description": "连接本机求职助手，读取招聘页面并执行已确认的任务。",
   "permissions": [
     "tabs",
     "scripting",
     "notifications"
   ],
   "host_permissions": [
-    "<all_urls>"
+    "https://*.zhipin.com/*",
+    "https://*.liepin.com/*",
+    "https://*.shixiseng.com/*",
+    "https://*.51job.com/*",
+    "https://*.zhaopin.com/*",
+    "https://*.nowcoder.com/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
+      "matches": [
+        "https://*.zhipin.com/*",
+        "https://*.liepin.com/*",
+        "https://*.shixiseng.com/*",
+        "https://*.51job.com/*",
+        "https://*.zhaopin.com/*",
+        "https://*.nowcoder.com/*"
+      ],
+      "js": [
+        "graduation.js",
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ]

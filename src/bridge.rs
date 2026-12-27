@@ -46,10 +46,11 @@ impl BrowserBridge {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         {
             let mut guard = self.outbound.lock().await;
+            if guard.is_some(){return}
             *guard = Some(tx);
         }
         self.connected.store(true, Ordering::SeqCst);
-        on_event("Chrome/Edge 扩展已连接到本地服务 (ws://127.0.0.1:8765)".to_string());
+        on_event("Chrome/Edge 扩展已与本地服务完成配对".to_string());
 
         loop {
             tokio::select! {
@@ -142,6 +143,152 @@ impl BrowserBridge {
                 map.remove(&req_id);
                 json!({ "ok": false, "error": format!("指令 {} 等待超过 {} 秒无响应", cmd, timeout_secs) })
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use crate::config::{DeliverConfig, JobItem};
+    use crate::db::JobDb;
+    use crate::worker::{AppState, deliver_queue};
+    use std::path::Path;
+
+    // Exercise the production queue against an in-memory database and scripted
+    // extension responses. Never connect to a browser or open a real URL.
+    async fn simulate(steps: Vec<(&str, Value)>, ids: Vec<i64>) -> (Result<(), String>, Vec<String>) {
+        let db = Arc::new(JobDb::open(Path::new(":memory:")).unwrap());
+        let jobs: Vec<JobItem> = (1..=2).map(|id| serde_json::from_value(json!({
+            "title":"test", "url":format!("https://example.invalid/job/{id}")
+        })).unwrap()).collect();
+        db.insert_collected_jobs("boss", &jobs).unwrap();
+        let bridge = BrowserBridge::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *bridge.outbound.lock().await = Some(tx);
+        let state = AppState::new(bridge.clone(), db.clone());
+        let cfg = DeliverConfig { platform:"boss".into(), delivery_ids:ids, ..Default::default() };
+        let worker = tokio::spawn(deliver_queue(state, cfg, false));
+        let mut script = vec![
+            ("open_tab", json!({"ok":true,"tab_id":42})),
+            ("check_risk_challenge", json!({"ok":true,"is_challenge":false})),
+        ];
+        let mut refreshed = false;
+        script.extend(steps);
+        for (expected, reply) in script {
+            let raw = tokio::time::timeout(Duration::from_secs(3),rx.recv()).await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(req["cmd"],expected);
+            if expected == "boss_prepare" {
+                assert_eq!(req["reopen"],true);
+                assert_eq!(req["title"],"test");
+            }
+            if expected == "boss_refresh_detail" {
+                assert!(!refreshed);
+                assert_eq!(req["tab_id"],42);
+                assert_eq!(req["url"],"https://example.invalid/job/1");
+                refreshed = true;
+            }
+            if expected == "check_job" && refreshed {
+                assert_eq!(req["require_reopen"],true);
+                assert_eq!(req["url"],"https://example.invalid/job/1");
+                assert_eq!(req["tab_id"],42);
+            }
+            if expected == "check_job" && reply["status"] != "clicked" {
+                assert_ne!(req["click"],true);
+            }
+            let id = req["id"].as_u64().unwrap();
+            bridge.pending.lock().await.remove(&id).unwrap().send(reply).unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3),worker).await.unwrap().unwrap();
+        assert!(rx.try_recv().is_err());
+        let buckets = db.list_pending_rows("boss").unwrap().into_iter().map(|r|r.bucket).collect();
+        (result,buckets)
+    }
+
+    #[tokio::test]
+    async fn uncertain_chat_stops_before_next_job_and_leaves_tab_open() {
+        let (result,buckets) = simulate(vec![
+            ("check_job",json!({"ok":true,"status":"ready"})),
+            ("check_job",json!({"ok":true,"status":"clicked"})),
+            ("query_selector",json!({"ok":true,"found":false})),
+            ("query_selector",json!({"ok":true,"found":true})),
+            ("boss_prepare",json!({"ok":true,"status":"prepared"})),
+            ("boss_send_text",json!({"ok":false,"error":"test failure"})),
+        ], vec![1,2]).await;
+        assert!(result.unwrap_err().contains("test failure"));
+        assert_eq!(buckets,["review","pending"]);
+    }
+
+    #[tokio::test]
+    async fn reopened_chat_checks_history_before_sending() {
+        for contacted in [true, false] {
+            let mut script = vec![
+                ("check_job",json!({"ok":true,"status":"ready","reopen":true})),
+                ("check_job",json!({"ok":true,"status":"clicked","reopen":true})),
+                ("query_selector",json!({"ok":true,"found":false})),
+                ("query_selector",json!({"ok":true,"found":true})),
+            ];
+            if contacted {
+                script.push(("boss_prepare",json!({"ok":true,"status":"contacted"})));
+            } else {
+                script.push(("boss_prepare",json!({"ok":true,"status":"prepared"})));
+                script.push(("boss_send_text",json!({"ok":true,"status":"text_seen"})));
+            }
+            script.push(("close_tab",json!({"ok":true})));
+            let (result,buckets) = simulate(script,vec![1]).await;
+            result.unwrap();
+            if contacted { assert_eq!(buckets,["contacted","pending"]); }
+            else { assert_eq!(buckets,["pending"]); }
+        }
+    }
+
+    #[tokio::test]
+    async fn first_popup_requires_verified_continue_before_sending() {
+        let start = vec![
+            ("check_job",json!({"ok":true,"status":"ready","reopen":false})),
+            ("check_job",json!({"ok":true,"status":"clicked","reopen":false})),
+            ("query_selector",json!({"ok":true,"found":false})),
+            ("query_selector",json!({"ok":true,"found":true,"url":"https://www.zhipin.com/job_detail/test.html"})),
+            ("boss_refresh_detail",json!({"ok":true,"status":"refreshed"})),
+            ("check_risk_challenge",json!({"ok":true,"is_challenge":false})),
+        ];
+        let mut stop = start.clone();
+        stop.push(("check_job",json!({"ok":true,"status":"ready","reopen":false})));
+        let (result,buckets) = simulate(stop,vec![1,2]).await;
+        assert!(result.unwrap_err().contains("不会再次发起沟通"));
+        assert_eq!(buckets,["review","pending"]);
+
+        let mut success = start;
+        success.extend([
+            ("check_job",json!({"ok":true,"status":"loading"})),
+            ("check_job",json!({"ok":true,"status":"ready","reopen":true})),
+            ("check_job",json!({"ok":true,"status":"clicked","reopen":true})),
+            ("query_selector",json!({"ok":true,"found":true,"url":"https://www.zhipin.com/web/geek/chat"})),
+            ("boss_prepare",json!({"ok":true,"status":"prepared"})),
+            ("boss_send_text",json!({"ok":true,"status":"text_seen"})),
+            ("close_tab",json!({"ok":true})),
+        ]);
+        let (result,buckets) = simulate(success,vec![1]).await;
+        result.unwrap();
+        assert_eq!(buckets,["pending"]);
+    }
+
+    #[tokio::test]
+    async fn require_consistent_closure_label() {
+        let closed = json!({"ok":true,"status":"closed","closed_label":"职位已关闭"});
+        for (reply,expected) in [
+            (closed.clone(),"closed"),
+            (json!({"ok":true,"status":"ready"}),"review"),
+            (json!({"ok":true,"status":"closed","closed_label":"已下线"}),"review"),
+        ] {
+            let (result,buckets) = simulate(vec![
+                ("check_job",closed.clone()),
+                ("check_job",reply),
+                ("close_tab",json!({"ok":true})),
+            ],vec![1]).await;
+            result.unwrap();
+            assert_eq!(buckets,[expected,"pending"]);
         }
     }
 }

@@ -15,11 +15,15 @@ pub struct DeliverConfig {
     #[serde(default = "default_platform")]
     pub platform: String,
     /// 勾选参与并发执行的招聘平台列表（为空时默认仅执行当前 platform）
+    #[serde(skip)]
+    pub delivery_ids: Vec<i64>,
     #[serde(default)]
     pub selected_platforms: Vec<String>,
     /// 岗位搜索关键词，支持中英文逗号或顿号分隔
     #[serde(default)]
     pub keywords: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graduation_year: Option<u16>,
     /// 每个（城市 × 关键词）采集的岗位数量上限
     #[serde(default = "default_per_keyword_count")]
     pub per_keyword_count: usize,
@@ -179,7 +183,7 @@ fn default_interval_secs() -> u64 {
     2
 }
 fn default_daily_limit() -> usize {
-    150
+    10
 }
 fn default_background_tab() -> bool {
     true
@@ -190,15 +194,17 @@ impl Default for DeliverConfig {
         Self {
             platform: default_platform(),
             selected_platforms: Vec::new(),
+            graduation_year: None,
+            delivery_ids: Vec::new(),
             keywords: "AI应用开发".to_string(),
             per_keyword_count: default_per_keyword_count(),
-            cities: vec!["101190100".to_string()],
+            cities: vec!["100010000".to_string()],
             custom_cities: Vec::new(),
             positions: Vec::new(),
             position_custom: String::new(),
             job_type: String::new(),
-            degree: vec!["203".to_string()],
-            greeting: "您好，看到贵司岗位与我的背景很匹配，希望能有机会进一步沟通，附上我的简历请您查收。".to_string(),
+            degree: Vec::new(),
+            greeting: "您好，看到贵司岗位与我的背景很匹配，希望能有机会进一步沟通。".to_string(),
             image_path: String::new(),
             liepin_cities: default_liepin_cities(),
             liepin_custom_cities: Vec::new(),
@@ -236,6 +242,8 @@ impl Default for DeliverConfig {
 pub struct JobItem {
     pub url: String,
     pub title: String,
+    #[serde(default)]
+    pub cohort_hint: String,
     #[serde(default)]
     pub company: String,
     #[serde(default)]
@@ -770,6 +778,22 @@ pub fn parse_job51_url(url: &str) -> Option<(String, String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_graduation_year_preserves_saved_cutoff() {
+        // Previous versions also stored the effective cutoff as graduation_year.
+        let mut cfg: DeliverConfig = serde_json::from_str(
+            r#"{"graduation_year":2027,"graduation_years":[2027,2032]}"#
+        ).unwrap();
+        assert_eq!(cfg.graduation_year, Some(2027));
+        cfg.graduation_year = Some(2028);
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(saved["graduation_year"], 2028);
+        assert!(saved.get("graduation_years").is_none());
+        cfg.graduation_year = None;
+        assert!(serde_json::to_value(&cfg).unwrap().get("graduation_year").is_none());
+    }
+
 
     #[test]
     fn test_decode_boss_salary() {

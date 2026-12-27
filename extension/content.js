@@ -209,6 +209,7 @@
         const areaEl = card.querySelector("span.company-location, .job-area");
 
         jobMap.set(dedupKey, {
+          cardText: jobMap.year ? card.innerText : "",
           url: fullUrl,
           title: jobName || "(未命名岗位)",
           company: companyEl ? companyEl.innerText.replace(/\s+/g, " ").trim() : "",
@@ -247,8 +248,35 @@
    * 通过 window.scrollBy 向下滚动页面，边滚边去重采集岗位；
    * 达到 targetCount 立即停止，或连续 3 次滚动无位移且无新岗位时判定触底并停止。
    */
-  async function handleCollectJobs(targetCount = 50, scrollPixels = 900, waitMs = 1200) {
-    const jobMap = new Map();
+  // Count matches toward the per-city limit, regardless of where a matching card occurs.
+  class CohortMap extends Map {
+    constructor(year) {
+      super();
+      this.year = year;
+      this.scanned = 0;
+    }
+    set(key, item) {
+      this.scanned++;
+      const text = item.cardText || "";
+      delete item.cardText;
+      if (this.year) {
+        const hint = text.split(/\n/).filter(line => /届|毕业/.test(line) && line.trim()!==item.title)
+          .join("\n").slice(0, 480);
+        if (classifyGraduation(item.title + "\n" + hint, this.year) === "earlier") return this;
+        item.cohort_hint = hint;
+      }
+      return super.set(key, item);
+    }
+  }
+
+  function matchesCohort(req, text) {
+    if (!req.graduation_year) return true;
+    const evidence = [req.title,req.cohort_hint,text].filter(Boolean).join("\n");
+    return classifyGraduation(evidence, req.graduation_year) !== "earlier";
+  }
+
+  async function handleCollectJobs(graduationYear, targetCount = 50, scrollPixels = 900, waitMs = 1200) {
+    const jobMap = new CohortMap(graduationYear);
     let stagnantRounds = 0; // 连续未增长的轮数（达到 3 轮认为已触底）
     const maxRounds = Math.max(targetCount * 3, 60); // 防止极端页面死循环
 
@@ -290,6 +318,8 @@
       title: document.title,
       url: location.href,
       target: targetCount,
+      scanned: jobMap.scanned,
+      filtered_year: graduationYear || null,
       count: jobs.length,
       reached_bottom: jobs.length < targetCount,
       jobs
@@ -514,6 +544,7 @@
 
       const storedUrl = `${baseSearchUrl}#job51_id=${encodeURIComponent(info.jobId)}&page=${pageIdx}`;
       jobMap.set(dedupKey, {
+        cardText: jobMap.year ? card.innerText : "",
         url: storedUrl,
         title: info.title,
         company: info.company,
@@ -525,8 +556,8 @@
     }
   }
 
-  async function handleCollectJob51Jobs(targetCount = 30, waitMs = 1800) {
-    const jobMap = new Map();
+  async function handleCollectJob51Jobs(graduationYear, targetCount = 30, waitMs = 1800) {
+    const jobMap = new CohortMap(graduationYear);
     let stagnantPages = 0;
     const maxPages = Math.max(Math.ceil(targetCount / 20) + 4, 10);
 
@@ -552,10 +583,12 @@
     const jobs = Array.from(jobMap.values()).slice(0, targetCount);
     return {
       ok: true,
-      ext_version: "0.3.1",
+      ext_version: "1.0.0",
       title: document.title,
       url: location.href,
       target: targetCount,
+      scanned: jobMap.scanned,
+      filtered_year: graduationYear || null,
       count: jobs.length,
       current_page: getJob51CurrentPage(),
       reached_bottom: jobs.length < targetCount,
@@ -573,7 +606,7 @@
       : [];
     return {
       ok: true,
-      ext_version: "0.3.1",
+      ext_version: "1.0.0",
       switched,
       requested_page: pageNum,
       current_page: getJob51CurrentPage(),
@@ -717,7 +750,7 @@
         return "external_only";
       }
       if (t.includes("投递成功") || t.includes("申请成功") || t.includes("快来扫码下载")) {
-        if (!outcome) outcome = "applied";
+        if (/投递成功|申请成功/.test(t)) outcome = "applied";
         shouldClose = true;
       }
     }
@@ -805,7 +838,10 @@
       };
     }
 
-    if (found.alreadyApplied) {
+    if (targetJobId && String(found.jobId) !== targetJobId) return {ok:true,status:"not_found"};
+    if (CLOSED.test(found.card.innerText)) return {ok:true,status:"closed"};
+    if (!matchesCohort(req,found.card.innerText)) return {ok:true,status:"cohort"};
+    if (found.alreadyApplied && PREVIOUS.test(found.applyBtnText)) {
       return {
         ok: true,
         status: "already_applied",
@@ -823,6 +859,7 @@
 
     found.card.scrollIntoView({ behavior: "instant", block: "center" });
     await sleep(60);
+    if (inactive(found.applyBtn) || !/投递|申请/.test(found.applyBtn.innerText)) return {ok:true,status:"not_found"};
     found.applyBtn.click();
 
     // 点击后按 120ms 间隔短轮询（最多 900ms），一旦出现按钮状态变化、弹窗或上限提示立即提前退出，避免无谓空等
@@ -862,7 +899,7 @@
     }
     return {
       ok: true,
-      status: "applied",
+      status: (dialogOutcome === "applied" || PREVIOUS.test(afterText)) ? "applied" : "unconfirmed",
       btn_text: afterText
     };
   }
@@ -943,6 +980,7 @@
 
         const storedUrl = `${baseSearchUrl}#zl_id=${encodeURIComponent(info.zlId)}`;
         jobMap.set(dedupKey, {
+          cardText: jobMap.year ? card.innerText : "",
           url: storedUrl,
           job_id: info.zlId,
           title: finalTitle,
@@ -977,6 +1015,7 @@
       const areaEl = card.querySelector("div.jobinfo__other-info-item");
 
       jobMap.set(dedupKey, {
+        cardText: jobMap.year ? card.innerText : "",
         url: fullUrl,
         title: (linkEl.innerText || "").replace(/\s+/g, " ").trim() || "(未命名岗位)",
         company: companyEl ? (companyEl.innerText || "").replace(/\s+/g, " ").trim() : "",
@@ -986,8 +1025,8 @@
     }
   }
 
-  async function handleCollectZhilianJobs(targetCount = 30, waitMs = 1500) {
-    const jobMap = new Map();
+  async function handleCollectZhilianJobs(graduationYear, targetCount = 30, waitMs = 1500) {
+    const jobMap = new CohortMap(graduationYear);
     let stagnantRounds = 0;
     const maxRounds = Math.max(Math.ceil(targetCount / 15) + 6, 15);
 
@@ -1033,10 +1072,12 @@
     const jobs = Array.from(jobMap.values()).slice(0, targetCount);
     return {
       ok: true,
-      ext_version: "0.3.1",
+      ext_version: "1.0.0",
       title: document.title,
       url: location.href,
       target: targetCount,
+      scanned: jobMap.scanned,
+      filtered_year: graduationYear || null,
       count: jobs.length,
       reached_bottom: jobs.length < targetCount,
       jobs
@@ -1146,6 +1187,8 @@
     // 点击左侧卡片激活（使其成为 job-card--active 并刷新右侧详情面板）
     found.card.scrollIntoView({ behavior: "instant", block: "center" });
     await sleep(60);
+    if (targetId && String(found.zlId) !== targetId) return {ok:true,status:"not_found"};
+    if (CLOSED.test(found.card.innerText)) return {ok:true,status:"closed"};
     found.card.click();
 
     // 等待右侧详情标题与投递按钮同步刷新（最多 2s，提前退出）
@@ -1178,6 +1221,12 @@
       };
     }
 
+    const liveTitle = document.querySelector(".job-detail-summary__title-text")?.innerText.trim();
+    if (!liveTitle || (found.title && !liveTitle.includes(found.title.trim()))) return {ok:true,status:"not_found"};
+    const details = document.querySelector(".job-detail-description,.job-detail__description,.job-description")?.innerText;
+    if (!matchesCohort(req, [found.card.innerText,details].join("\n"))) return {ok:true,status:"cohort"};
+    if (CLOSED.test(applyBtn.innerText)) return {ok:true,status:"closed"};
+    if (inactive(applyBtn) && !PREVIOUS.test(applyBtn.innerText)) return {ok:true,status:"not_found"};
     const btnText = (applyBtn.innerText || "").replace(/\s+/g, " ").trim();
     if (
       /已投递|已申请|继续沟通|立即沟通/.test(btnText) ||
@@ -1187,6 +1236,7 @@
       return { ok: true, status: "already_applied", btn_text: btnText };
     }
 
+    if (!/投递|申请/.test(btnText)) return {ok:true,status:"not_found"};
     applyBtn.click();
 
     // 短轮询结果（最多 1.2s，出现弹窗/状态变化/上限立即退出）
@@ -1228,7 +1278,7 @@
     }
 
     const afterText = (applyBtn.innerText || "").replace(/\s+/g, " ").trim();
-    return { ok: true, status: "applied", btn_text: afterText };
+    return { ok: true, status: PREVIOUS.test(afterText) ? "applied" : "unconfirmed", btn_text: afterText };
   }
 
   /**
@@ -1257,6 +1307,7 @@
           card.querySelector(".company-name, [class*='company-name'], .line-two a, .line-two span");
 
         jobMap.set(dedupKey, {
+          cardText: jobMap.year ? card.innerText : "",
           url: fullUrl,
           title: (titleEl.innerText || "").replace(/\s+/g, " ").trim() || "(未命名岗位)",
           company: companyEl ? (companyEl.innerText || "").replace(/\s+/g, " ").trim() : "",
@@ -1289,7 +1340,7 @@
     }
   }
 
-  async function handleCollectNowcoderJobs(targetCount = 30, waitMs = 1800, keyword = "") {
+  async function handleCollectNowcoderJobs(graduationYear, targetCount = 30, waitMs = 1800, keyword = "") {
     // 若搜索页输入框未自动带入关键词，自动填入并按回车触发前端搜索
     if (keyword) {
       const searchInput = document.querySelector("input[placeholder*='请输入公司名或职位名搜索']");
@@ -1301,7 +1352,7 @@
       }
     }
 
-    const jobMap = new Map();
+    const jobMap = new CohortMap(graduationYear);
     let stagnantPages = 0;
     const maxPages = Math.max(Math.ceil(targetCount / 20) + 4, 12);
 
@@ -1332,10 +1383,12 @@
     const jobs = Array.from(jobMap.values()).slice(0, targetCount);
     return {
       ok: true,
-      ext_version: "0.2.6",
+      ext_version: "1.0.0",
       title: document.title,
       url: location.href,
       target: targetCount,
+      scanned: jobMap.scanned,
+      filtered_year: graduationYear || null,
       count: jobs.length,
       reached_bottom: jobs.length < targetCount,
       jobs
@@ -1377,6 +1430,7 @@
         const areaEl = card.querySelector("[class*='job-dq'], span[class*='dq']");
 
         jobMap.set(dedupKey, {
+          cardText: jobMap.year ? card.innerText : "",
           url: fullUrl,
           title: (titleEl.innerText || "").replace(/\s+/g, " ").trim() || "(未命名岗位)",
           company: companyEl ? companyEl.innerText.replace(/\s+/g, " ").trim() : "",
@@ -1414,8 +1468,8 @@
    * 猎聘采集逻辑：猎聘搜索页使用 Ant Design 分页（li.ant-pagination-next），
    * 每页采集完卡片后点击“下一页”继续采集，直至达到 targetCount 或到达末页。
    */
-  async function handleCollectLiepinJobs(targetCount = 30, waitMs = 1800) {
-    const jobMap = new Map();
+  async function handleCollectLiepinJobs(graduationYear, targetCount = 30, waitMs = 1800) {
+    const jobMap = new CohortMap(graduationYear);
     let stagnantPages = 0;
     const maxPages = Math.max(Math.ceil(targetCount / 15) + 5, 15);
 
@@ -1451,6 +1505,8 @@
       title: document.title,
       url: location.href,
       target: targetCount,
+      scanned: jobMap.scanned,
+      filtered_year: graduationYear || null,
       count: jobs.length,
       reached_bottom: jobs.length < targetCount,
       jobs
@@ -1653,6 +1709,7 @@
         const cleanSalary = /\d/.test(decodedSalary) ? decodedSalary : "薪资见详情";
 
         jobMap.set(dedupKey, {
+          cardText: jobMap.year ? decodeShixisengText(card.innerText || "", fontMap) : "",
           url: fullUrl,
           title: decodeShixisengText(linkEl.innerText || "", fontMap) || "(未命名岗位)",
           company: companyEl ? (companyEl.innerText || "").replace(/\s+/g, " ").trim() : "",
@@ -1689,8 +1746,8 @@
   /**
    * 实习僧采集：加载当前页 WOFF 映射表后扫描本页岗位（single_page=true 时由 Rust 通过 page=1,2,3... 换页）
    */
-  async function handleCollectShixisengJobs(targetCount = 30, waitMs = 1200, singlePage = true) {
-    const jobMap = new Map();
+  async function handleCollectShixisengJobs(graduationYear, targetCount = 30, waitMs = 1200, singlePage = true) {
+    const jobMap = new CohortMap(graduationYear);
     await sleep(500);
     const fontMap = await loadShixisengFontMap();
     scanShixisengJobsIntoMap(jobMap, fontMap);
@@ -1720,11 +1777,13 @@
     const jobs = Array.from(jobMap.values()).slice(0, targetCount);
     return {
       ok: true,
-      ext_version: "0.2.3",
+      ext_version: "1.0.0",
       font_decoded: Object.keys(fontMap).length,
       title: document.title,
       url: location.href,
       target: targetCount,
+      scanned: jobMap.scanned,
+      filtered_year: graduationYear || null,
       count: jobs.length,
       reached_bottom: jobs.length === 0,
       jobs
@@ -1813,65 +1872,270 @@
     return { ok: true, message: `已向${direction === "up" ? "上" : "下"}滚动 ${Math.abs(delta)} 像素` };
   }
 
-  /**
-   * 动作 6：upload_image（通过 DataTransfer 给隐藏的 <input type="file"> 写入本地图片并触发上传）
-   * 参考 Get_jobs 项目 Boss.java 中的定位器，不要求控件可见，只要已挂载在 DOM 中即可。
-   */
-  function findImageFileInput() {
-    const selectors = [
-      "div.btn-sendimg[aria-label='发送图片'] input[type='file']",
-      "div[aria-label='发送图片'].btn-sendimg input[type='file']",
-      "[aria-label='发送图片'] input[type='file']",
-      "input[type='file'][accept*='image/gif'][accept*='image/jpeg']",
-      "input[type='file'][accept*='image']",
-      "input[type='file']"
-    ];
+  // The editor and its send button are re-mounted when the conversation changes.
+  // Keep the original DOM references across commands. Never retry a side effect.
+  const CHAT_INPUT = '#chat-input[contenteditable="true"],textarea#chat-input,textarea.input-area';
+  const CHAT_SEND = '.chat-op button[type="send"],button.btn-send,button[type="send"],.chat-op .btn-send';
+  const MY_MESSAGES = '.chat-message .item-myself, .message-item.item-myself';
+  const normalizeMessage = value => String(value || "").replace(/[\u200b\ufeff]/g,"").replace(/\s+/g," ").trim();
+  const inputText = el => normalizeMessage(el.value ?? el.innerText);
+  const failChat = error => ({ok:false,error});
+  let conversation = null;
 
-    // 先在主文档查找，再检查同源 iframe
-    const docs = [document];
-    document.querySelectorAll("iframe").forEach((frame) => {
-      try {
-        if (frame.contentDocument) docs.push(frame.contentDocument);
-      } catch {
-        // 跨域 iframe 无权访问，直接忽略
-      }
-    });
-
-    for (const doc of docs) {
-      for (const sel of selectors) {
-        const el = doc.querySelector(sel);
-        if (el) return el;
-      }
-    }
-    return null;
+  function buttonFor(editor) {
+    const scope = editor.closest(".editor-container,.chat-editor,.chat-im") || editor.parentElement;
+    const buttons = Array.from(scope.querySelectorAll(CHAT_SEND)).filter(isElementVisible);
+    return buttons.length === 1 ? buttons[0] : null;
   }
 
-  function handleUploadImage(base64Data, filename = "resume.png", mimeType = "image/png") {
-    const inputEl = findImageFileInput();
-    if (!inputEl) {
-      return {
-        ok: false,
-        not_found: true,
-        error: "当前页面未找到图片上传控件（<input type='file'>），可能处于不含发图按钮的简化打招呼层。"
-      };
+  function sameChat(ctx) {
+    return !!ctx && ctx.url === location.href && ctx.editor.isConnected &&
+      ctx.editor === Array.from(document.querySelectorAll(CHAT_INPUT)).find(isElementVisible) &&
+      (!ctx.panel || ctx.panel.isConnected) &&
+      (!ctx.identity || ctx.identity === chatHeader(ctx.panel).identity);
+  }
+
+  function ownMessages(ctx) {
+    return Array.from((ctx.panel || document).querySelectorAll(MY_MESSAGES)).filter(isElementVisible);
+  }
+
+  function containsGreeting(row, text) {
+    const message = row.querySelector(".message-content") || row;
+    const copy = message.cloneNode(true);
+    copy.querySelectorAll(".message-status,.item-time,.avatar,.quote-message,.message-avatar").forEach(e=>e.remove());
+    const expected = normalizeMessage(text);
+    const body = copy.querySelector(".text") || copy;
+    return normalizeMessage(body.textContent) === expected ||
+      normalizeMessage(body.textContent).replace(/\s/g,"") === expected.replace(/\s/g,"");
+  }
+
+  const jobKey = s => normalizeMessage(s).normalize("NFKC").replace(/\s/g,"").toLowerCase();
+  function chatHeader(panel) {
+    const get = selector => jobKey(panel?.querySelector(".top-info-content "+selector)?.textContent);
+    const title = get(".position-name"), company = get(".base-info > span:not(.base-title)");
+    const name = get(".name-text");
+    return {title,company,name,identity:JSON.stringify([name,company,title])};
+  }
+
+  // "继续沟通" can mean an empty conversation. Wait for this job's header
+  // and history, then recheck before any send. Never count the editor as a row.
+  function historyList(panel) {
+    if (!panel || Array.from(panel.querySelectorAll(".pre-loading,[aria-busy=true]")).some(isElementVisible)) return null;
+    const lists = panel.querySelectorAll(".chat-message > .im-list");
+    if (lists.length !== 1 || lists[0].checkVisibility?.({visibilityProperty:true}) === false) return null;
+    return lists[0];
+  }
+
+  // BOSS renders its competition analysis as an incoming card. Do not
+  // classify ordinary chat text, a quotation or an unrelated card as a hint.
+  function isCompetitionCard(row) {
+    if (!row.matches(".message-item.item-friend") ||
+        row.querySelector(".quote-message,.text-content,.message-image-content,.voice,.item-resume")) return false;
+    const cards = row.querySelectorAll(".message-card-wrap");
+    if (cards.length !== 1) return false;
+    const card = cards[0];
+    const title = jobKey(card.querySelector(".message-card-top-title")?.textContent);
+    const buttons = card.querySelectorAll(".message-card-buttons .card-btn");
+    if (!/^[你您]与该职位竞争者pk情况$/.test(title) || buttons.length !== 1 ||
+        jobKey(buttons[0].textContent) !== "查看详细分析") return false;
+    const rest = row.cloneNode(true);
+    rest.querySelectorAll(".item-time,.message-card-wrap").forEach(el=>el.remove());
+    return !normalizeMessage(rest.textContent);
+  }
+
+  function inspectHistory(ctx) {
+    const list = historyList(ctx.panel);
+    if (!list || ctx.list !== list) return failChat("聊天记录尚未加载完成");
+    let incoming = false;
+    for (const row of list.children) {
+      if (row.matches(".message-item.item-system")) continue;
+      if (row.matches(".message-item.item-myself")) {
+        if (row.querySelector(".status-error,.send-failed,.status-loading,.sending,[aria-label='发送失败']"))
+          return failChat("聊天中有发送失败或仍在发送的消息，请先核对");
+        if (!row.querySelector(".status-read,.status-delivery") && !row.innerText.trim() && !row.querySelector("img.message-image"))
+          return failChat("无法确认已有消息的发送状态");
+        return {ok:true,status:"contacted"};
+      }
+      if (!row.matches(".message-item.item-friend")) return failChat("无法识别聊天记录");
+      if (isCompetitionCard(row)) continue;
+      if (!row.querySelector(".item-jobdesc")) incoming = true;
     }
+    return incoming ? failChat("已有对方发来的消息，请查看后手动回复") : null;
+  }
 
-    // 把 Python 传来的 Base64 字符串解码成二进制字节数组
-    const binaryStr = atob(base64Data);
-    const bytes = new Uint8Array(binaryStr.length);
-    for (let i = 0; i < binaryStr.length; i++) {
-      bytes[i] = binaryStr.charCodeAt(i);
+  async function checkExistingChat(ctx,req) {
+    const until=Date.now()+6500;
+    let stableSince=0, previous="";
+    do {
+      if (!sameChat(ctx)) return failChat("会话已切换");
+      const header=chatHeader(ctx.panel), list=historyList(ctx.panel);
+      if (!list || !header.name || !header.title || !header.company ||
+          header.title!==jobKey(req.title) || header.company!==jobKey(req.company)) {
+        stableSince=0;
+      } else {
+        const signature=JSON.stringify([header.identity,list.childElementCount,list.lastElementChild?.dataset.mid]);
+        if (!stableSince || list!==ctx.list || previous!==signature) {
+          stableSince=Date.now();
+          previous=signature;
+          ctx.list=list;
+        } else if (Date.now()-stableSince>=1600) {
+          ctx.identity=header.identity;
+          return inspectHistory(ctx);
+        }
+      }
+      await sleep(180);
+    } while (Date.now()<until);
+    return failChat("无法确认聊天中的公司、岗位或记录是否加载完成");
+  }
+
+  // Read-only check. Never call prepareChat, store a send context, return
+  // message text, switch the selected recipient, or touch the input.
+  async function inspectOpenChat(req) {
+    if (location.pathname !== "/web/geek/chat") return failChat("请先打开对应的 BOSS 聊天页面");
+    const inputs = Array.from(document.querySelectorAll(CHAT_INPUT)).filter(isElementVisible);
+    if (inputs.length !== 1 || inactive(inputs[0])) return failChat("未找到唯一可用的聊天输入框");
+    const editor = inputs[0], panel = editor.closest(".chat-conversation");
+    const ctx = {editor,panel,url:location.href};
+    const result = await checkExistingChat(ctx,req);
+    if (!ctx.identity || !sameChat(ctx)) return result || failChat("无法确认聊天对象");
+    const rows = Array.from(ctx.list.children);
+    const info = {
+      cards: rows.filter(isCompetitionCard).length,
+      incoming: rows.filter(r=>r.matches(".item-friend") && !isCompetitionCard(r) && !r.querySelector(".item-jobdesc")).length,
+      cardRows: rows.filter(r=>r.querySelector(".message-card-wrap")).length,
+      sendControl: !!buttonFor(editor),
+      imageControl: panel.querySelectorAll(".btn-sendimg input[type=file],[aria-label='发送图片'] input[type=file]").length===1,
+      draft: !!inputText(editor)
+    };
+    return {...(result || {ok:true,status:"empty"}), ...info};
+  }
+
+  // The first-contact editor lives on /job_detail/, without the full chat's
+  // image control. Never type into it or click its Send button.
+  function verifyFirstPopup(req) {
+    const target = new URL(req.url);
+    if (target.origin !== "https://www.zhipin.com" || location.origin !== target.origin ||
+        !target.pathname.startsWith("/job_detail/") || target.pathname !== location.pathname)
+      return failChat("职位页面已切换，未刷新");
+    const editors = Array.from(document.querySelectorAll("#chat-input,textarea.input-area")).filter(isElementVisible);
+    if (editors.length !== 1 || editors[0].closest(".chat-conversation"))
+      return failChat("无法确认首次沟通弹窗，未刷新");
+    if (inputText(editors[0])) return failChat("首次沟通弹窗有草稿，已保留原文，未刷新");
+    return {ok:true,status:"first_popup"};
+  }
+
+  async function prepareChat(req) {
+    conversation = null;
+    if (location.pathname !== "/web/geek/chat")
+      return failChat("未进入完整聊天页，未填写招呼语");
+    const inputs = Array.from(document.querySelectorAll(CHAT_INPUT)).filter(isElementVisible);
+    if (inputs.length !== 1 || inactive(inputs[0])) return failChat("未找到唯一可用的聊天输入框");
+    const editor = inputs[0], text = String(req.text || "").trim();
+    const ctx = {editor,text,url:location.href,panel:editor.closest(".chat-conversation"),phase:"ready"};
+    if (req.reopen || req.title || req.company) {
+      const prior = await checkExistingChat(ctx,req);
+      if (prior) return prior;
+      if (!sameChat(ctx)) return failChat("会话已切换");
     }
+    if (text.length >= 1000) return failChat("招呼语过长，请缩短到 1000 字以内");
+    if (inputText(editor) && inputText(editor) !== normalizeMessage(text))
+      return failChat("聊天框内有其他草稿，已保留原文");
+    if (text && ownMessages(ctx).some(row=>containsGreeting(row,text)))
+      return failChat("会话中已有相同招呼语，未重复发送");
 
-    // 用 DataTransfer 构造标准 FileList 并赋值给 input.files，再派发 change 事件触发网页上传逻辑
-    const file = new File([bytes], filename, { type: mimeType });
-    const dt = new DataTransfer();
-    dt.items.add(file);
-    inputEl.files = dt.files;
-    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    if (text) {
+      editor.focus({preventScroll:true});
+      if (editor.isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        // Prefer the browser editing path. Background tabs may not support it.
+        try { document.execCommand("insertText",false,text); } catch {}
+        if (inputText(editor) !== normalizeMessage(text)) editor.textContent = text;
+        editor.dispatchEvent(new InputEvent("input", {bubbles:true, data:text, inputType:"insertText"}));
+        editor.dispatchEvent(new Event("change",{bubbles:true}));
+      } else if (!setElementText(editor,text)) {
+        return failChat("无法填写招呼语");
+      }
+      const until=Date.now()+6000;
+      let reason="未找到当前聊天框的发送按钮";
+      do {
+        await sleep(125);
+        if (!sameChat(ctx)) return failChat("输入时会话发生变化，请核对聊天对象");
+        const button=buttonFor(editor);
+        if(inputText(editor)!==normalizeMessage(text)) reason="输入内容未保留或发生变化";
+        else if(!button) reason="未找到当前聊天框的发送按钮";
+        else if(inactive(button)) reason="招呼语已填入，但发送按钮一直不可用";
+        else {
+          conversation=ctx;
+          return {ok:true,status:"prepared"};
+        }
+      } while(Date.now()<until);
+      return failChat(reason);
+    }
+    ctx.phase="image";
+    conversation=ctx;
+    return {ok:true,status:"prepared"};
+  }
 
-    return { ok: true, message: `已将图片 ${filename} 写入上传控件并触发发送` };
+  async function confirmNewMessage(ctx, prior, image) {
+    const kind=image?"图片简历":"招呼语";
+    const previousIds = new Set(prior.map(row=>row.dataset.mid).filter(Boolean));
+    const until = Date.now() + (image?15000:8500);
+    let seenAt=0;
+    do {
+      await sleep(160);
+      if(!sameChat(ctx)) return failChat("会话发生变化，无法确认"+kind+"是否发出");
+      const row = ownMessages(ctx).find(item=>
+        !prior.includes(item) && !previousIds.has(item.dataset.mid) &&
+        (image ? item.querySelector(".message-image-content img, img.message-image") : containsGreeting(item,ctx.text)));
+      if(row?.querySelector(".status-error,.send-failed,[aria-label='发送失败']"))
+        return failChat("页面提示"+kind+"发送失败");
+      if(row && !row.querySelector(".status-loading,.sending") && (image || !inputText(ctx.editor))) {
+        if (!seenAt) seenAt=Date.now();
+        if (Date.now()-seenAt>=650 || row.querySelector(".status-delivery,.status-read")) {
+          ctx.phase=image?"done":"image";
+          return {ok:true,status:image?"image_seen":"text_seen"};
+        }
+      } else seenAt=0;
+    } while(Date.now()<until);
+    if(!image && inputText(ctx.editor))return failChat("已点发送，但文字仍在输入框中");
+    return failChat("未看到新增的己方"+kind+"，请核对聊天记录");
+  }
+
+  async function sendChatText() {
+    const ctx=conversation;
+    if(!sameChat(ctx) || ctx.phase!=="ready")return failChat("会话已切换或发送操作已执行");
+    const button=buttonFor(ctx.editor);
+    if(inactive(button) || inputText(ctx.editor)!==normalizeMessage(ctx.text))
+      return failChat("发送前按钮状态或输入文字已变化");
+    if (ctx.list && inspectHistory(ctx)) return failChat("聊天记录发生变化，未点击发送，请先核对");
+    const prior=ownMessages(ctx);
+    if(prior.some(row=>containsGreeting(row,ctx.text)))return failChat("发现相同招呼语，未重复发送");
+    ctx.phase="sending";
+    button.click();
+    return confirmNewMessage(ctx,prior,false);
+  }
+
+  async function sendChatImage(req) {
+    const ctx=conversation;
+    if(!sameChat(ctx) || ctx.phase!=="image")return failChat("无法确认原会话，未发送图片简历");
+    if (ctx.list && (!ctx.text ? inspectHistory(ctx) : historyList(ctx.panel)!==ctx.list ||
+        ownMessages(ctx).length!==1 || !containsGreeting(ownMessages(ctx)[0],ctx.text)))
+      return failChat("聊天记录发生变化，未发送图片");
+    const container=ctx.editor.closest(".chat-editor,.chat-im") || ctx.panel || document;
+    const inputs=container.querySelectorAll(".btn-sendimg input[type=file],[aria-label='发送图片'] input[type=file]");
+    if(inputs.length!==1 || inputs[0].disabled)return failChat("未找到当前会话的可用发图按钮");
+    if(!["image/png","image/jpeg","image/jpg","image/gif"].includes(req.mime_type))return failChat("图片格式不受支持");
+    const files=new DataTransfer();
+    files.items.add(new File([Uint8Array.from(atob(req.base64),c=>c.charCodeAt(0))],req.filename,{type:req.mime_type}));
+    const prior=ownMessages(ctx);
+    ctx.phase="uploading";
+    inputs[0].files=files.files;
+    inputs[0].dispatchEvent(new Event("change",{bubbles:true}));
+    return confirmNewMessage(ctx,prior,true);
   }
 
   /**
@@ -1898,6 +2162,84 @@
     return best;
   }
 
+  // Match live job controls, never the text of a recommended job or a hidden button.
+  const CLOSED = /(?:职位|岗位|招聘|该职务|该实习)(?:信息)?(?:已|已经)?(?:停止招聘|结束|下线|关闭|过期|失效|暂停|停止|招满|不存在|截止|撤销)|停止招聘|暂停招聘|不再招聘|已招满|已下架|已下线|已停止招人/;
+  const PREVIOUS = /^(?:继续沟通|继续聊|已沟通|已投递|已申请|已投简历)/;
+  function inactive(el) {
+    return !el || !el.isConnected || !isElementVisible(el) || el.disabled ||
+      el.closest('[disabled],[aria-disabled="true"],.disabled,.is-disabled') ||
+      window.getComputedStyle(el).pointerEvents === "none";
+  }
+
+  // On BOSS, descriptions, footers and recommendations can contain words
+  // like "已下线". Only a complete status label for this vacancy is evidence.
+  const BOSS_CLOSED = /^(?:(?:该|此|本)?(?:职位|岗位|招聘|职务|实习)(?:信息)?)?(?:已(?:经)?)?(?:停止招聘|暂停招聘|不再招聘|结束招聘|招聘结束|结束|下线|下架|关闭|过期|失效|招满|不存在|截止|撤销|停止招人)[。！!]?$/;
+  const OTHER_JOBS = ".recommend,.recommend-list,.job-recommend,.similar-job,.job-recommend-box,.job-card-wrapper,.job-list-box,.job-list,.related-jobs";
+  function bossClosedLabel(controlSelector) {
+    const selector = controlSelector + ",.job-status,.job-state,.job-banner .job-closed,.job-banner .job-offline,.job-op .btn-disabled,.job-detail .job-offline,.job-detail .job-closed";
+    for (const el of document.querySelectorAll(selector)) {
+      if (el.closest(OTHER_JOBS + ",.job-sec-text,.job-description,.job-detail-section,footer,aside,[aria-hidden=true]") ||
+          !isElementVisible(el)) continue;
+      const label = el.innerText.replace(/\s/g, "");
+      if (BOSS_CLOSED.test(label) && /已|职位|岗位|招聘|职务|实习|停止招人/.test(label)) return label;
+    }
+    return "";
+  }
+
+  function checkJob(req) {
+    const done = status => ({ok:true,status});
+    const target = new URL(req.url);
+    if (target.origin !== location.origin || target.pathname !== location.pathname)
+      return done("review");
+    const text = (document.body?.innerText || "").replace(/[ \t]/g, "");
+    if (req.platform !== "boss" && (CLOSED.test(document.title) || CLOSED.test(text.split(/相似职位|推荐职位|猜你喜欢/)[0])))
+      return done("closed");
+    const controls = {
+      boss: ["a.btn-startchat, a.op-btn-chat", /^(立即沟通|立即聊聊|立即开聊)$/],
+      liepin: ["button,a,[role=button],span", /^聊一聊$/],
+      shixiseng: ["div.btn-box.resume_apply,div.resume_apply", /^(投个简历|投递简历|立即投递)$/],
+      nowcoder: ["button,a,[role=button]", /^(立即申请|立即投递)$/],
+      job51: ["button,a", /^(申请职位|投递|立即投递|立即申请)$/],
+      zhilian: ["button,a,[role=button]", /^(立即投递|立即申请|投递简历)$/]
+    };
+    if (!controls[req.platform]) return done("review");
+    const [selector, valid] = controls[req.platform];
+    const reopen = el => req.platform === "boss" && /^(继续沟通|继续聊|已沟通)$/.test(el.innerText.replace(/\s/g,""));
+    const closedLabel = req.platform === "boss" ? bossClosedLabel(selector) : "";
+    const candidates = [];
+    for (const el of document.querySelectorAll(selector)) {
+      if (!isElementVisible(el) || el.closest(req.platform === "boss" ? OTHER_JOBS + ",aside,footer,[aria-hidden=true]" : ".recommend,.recommend-list,.job-recommend,.similar-job")) continue;
+      const label = (el.innerText || "").replace(/\s/g,"");
+      if (PREVIOUS.test(label) && !reopen(el)) return closedLabel ? {ok:true,status:"review",closed_label:closedLabel} : done("contacted");
+      if ((valid.test(label) || reopen(el)) && !inactive(el) && !candidates.some(parent => parent.contains(el)))
+        candidates.push(el);
+    }
+    if (closedLabel) {
+      // Contradictory signals must never trigger a click or a definitive closure.
+      return {ok:true, status:candidates.length ? "review" : "closed", closed_label:closedLabel};
+    }
+    if (!candidates.length) return done("loading");
+    if (candidates.length !== 1) return done("review");
+    if (req.graduation_year) {
+      const desc = Array.from(document.querySelectorAll(
+        ".job-sec-text,.job-detail-section .text,.job-description,.job-intro,.job-detail-content,.job_msg,.job-detail-box .job-detail"
+      )).filter(isElementVisible).map(el=>el.innerText).join("\n");
+      const main = desc || text.split(/相似职位|推荐职位|猜你喜欢|其他职位/)[0];
+      if (!matchesCohort(req,document.title+"\n"+main)) return done("cohort");
+    }
+    const existing = reopen(candidates[0]);
+    // Check again synchronously with the click. A refresh can briefly render
+    // the original "立即沟通" button while loading the saved contact state.
+    if (req.require_reopen && (!existing ||
+        !/^(继续沟通|继续聊)$/.test(candidates[0].innerText.replace(/\s/g,"")) ||
+        Array.from(document.querySelectorAll("#chat-input,textarea.input-area")).some(isElementVisible)))
+      return done("loading");
+    if (!req.click) return {...done("ready"),reopen:existing};
+    if (req.platform !== "boss") return done("review");
+    candidates[0].click();
+    return {...done("clicked"),reopen:existing};
+  }
+
   function handleQuerySelector(req) {
     const found = findBySelector(req.selector, req.text_contains || "", req.require_visible !== false);
     if (!found) {
@@ -1905,6 +2247,7 @@
     }
 
     if (req.action === "click") {
+      if (inactive(found.el)) return {ok:true,found:false};
       found.el.scrollIntoView({ behavior: "smooth", block: "center" });
       found.el.focus();
       found.el.click();
@@ -1961,7 +2304,7 @@
    * 跨平台登录拦截 / 风控验证检测：
    * - kind: "login" 表示需要重新登录（登录页跳转、猎聘 .ant-modal / 51job / 智联 / 牛客 / 实习僧登录弹窗、顶栏未登录按钮）
    * - kind: "risk"  表示出现滑块/图形验证码/安全检查
-   * 用于区分“页面正常但岗位已下线/无投递按钮（记录失败，满 3 次自动删除）”与“需要人工登录/验证（置顶提醒并等待恢复）”。
+   * 用于区分“页面正常但岗位已下线/无投递按钮（跳过并保留）”与“需要人工登录/验证（置顶提醒并等待恢复）”。
    */
   function handleCheckRiskChallenge(checkHeaderLogin = false) {
     const href = location.href || "";
@@ -2090,6 +2433,25 @@
 
   // 注册消息监听器：支持同步指令与异步指令（collect_jobs）
   chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
+    if (req.cmd === "boss_verify_popup") {
+      try { sendResponse(verifyFirstPopup(req)); }
+      catch { sendResponse(failChat("无法验证首次沟通弹窗")); }
+      return false;
+    }
+    if (["boss_check_chat","boss_prepare","boss_send_text","boss_send_image"].includes(req.cmd)) {
+      if (location.hostname !== "www.zhipin.com") {
+        sendResponse(failChat("当前页面不是 BOSS 直聘，已取消发送"));
+        return false;
+      }
+      const action = {boss_check_chat:inspectOpenChat,boss_prepare:prepareChat,boss_send_text:sendChatText,boss_send_image:sendChatImage}[req.cmd];
+      action(req).then(sendResponse).catch(()=>sendResponse(failChat("聊天页面状态异常，请手动核对")));
+      return true;
+    }
+    if (req.cmd === "check_job") {
+      try { sendResponse(checkJob(req)); }
+      catch { sendResponse({ok:false,status:"review"}); }
+      return false;
+    }
     // 异步指令：智联招聘分栏搜索页单卡片直投（左侧点卡片 + 右侧点立即投递）
     if (req.cmd === "apply_zhilian_card") {
       handleApplyZhilianCard(req)
@@ -2122,16 +2484,16 @@
       const isZhilian = req.platform === "zhilian" || location.hostname.includes("zhaopin.com");
       const isNowcoder = req.platform === "nowcoder" || location.hostname.includes("nowcoder.com");
       const task = isShixiseng
-        ? handleCollectShixisengJobs(req.target || 30, req.wait_ms || 1200, req.single_page !== false)
+        ? handleCollectShixisengJobs(req.graduation_year, req.target || 30, req.wait_ms || 1200, req.single_page !== false)
         : isLiepin
-          ? handleCollectLiepinJobs(req.target || 30, req.wait_ms || 1800)
+          ? handleCollectLiepinJobs(req.graduation_year, req.target || 30, req.wait_ms || 1800)
           : isJob51
-            ? handleCollectJob51Jobs(req.target || 30, req.wait_ms || 1800)
+            ? handleCollectJob51Jobs(req.graduation_year, req.target || 30, req.wait_ms || 1800)
             : isZhilian
-              ? handleCollectZhilianJobs(req.target || 30, req.wait_ms || 1800)
+              ? handleCollectZhilianJobs(req.graduation_year, req.target || 30, req.wait_ms || 1800)
               : isNowcoder
-                ? handleCollectNowcoderJobs(req.target || 30, req.wait_ms || 1800, req.keyword || "")
-                : handleCollectJobs(req.target || 50, req.scroll_pixels || 900, req.wait_ms || 1200);
+                ? handleCollectNowcoderJobs(req.graduation_year, req.target || 30, req.wait_ms || 1800, req.keyword || "")
+                : handleCollectJobs(req.graduation_year, req.target || 50, req.scroll_pixels || 900, req.wait_ms || 1200);
       task
         .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ ok: false, error: `岗位采集失败: ${err?.message || err}` }));
@@ -2151,8 +2513,6 @@
         sendResponse(handleRead(req.max_chars || 1500));
       } else if (req.cmd === "scroll") {
         sendResponse(handleScroll(req.direction || "down", req.pixels || 600));
-      } else if (req.cmd === "upload_image") {
-        sendResponse(handleUploadImage(req.base64 || "", req.filename || "resume.png", req.mime_type || "image/png"));
       } else if (req.cmd === "query_selector") {
         sendResponse(handleQuerySelector(req));
       } else if (req.cmd === "banner") {

@@ -338,29 +338,26 @@ async fn wait_if_paused(state: &Arc<AppState>) -> bool {
     true
 }
 
+pub fn resume_mime(path: &Path, data: &[u8]) -> Result<&'static str, String> {
+    if data.len()>10*1024*1024 {return Err("图片不能超过 10 MB".into())}
+    match path.extension().and_then(|ext|ext.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "jpg"|"jpeg" if data.starts_with(&[0xff,0xd8,0xff])=>Ok("image/jpeg"),
+        "png" if data.starts_with(b"\x89PNG\r\n\x1a\n")=>Ok("image/png"),
+        "webp" if data.starts_with(b"RIFF") && data.get(8..12)==Some(b"WEBP")=>Ok("image/webp"),
+        "gif" if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")=>Ok("image/gif"),
+        _=>Err("请选择文件内容与后缀相符的 PNG、JPEG、WebP 或 GIF 图片".into()),
+    }
+}
+
 fn load_image_payload(path_str: &str) -> Result<(String, String, String), String> {
     let path = Path::new(path_str.trim());
-    if !path.is_file() {
-        return Err(format!("找不到本地图片简历文件：{}", path.display()));
+    if !path.is_file() {return Err("图片简历不存在，请重新选择。".into())}
+    if fs::metadata(path).map_err(|e|e.to_string())?.len()>10*1024*1024 {
+        return Err("图片不能超过 10 MB".into())
     }
     let bytes = fs::read(path).map_err(|e| format!("读取图片失败: {}", e))?;
-    let filename = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("resume.png")
-        .to_string();
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("png")
-        .to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        _ => "image/png",
-    }
-    .to_string();
+    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("resume.png").to_string();
+    let mime = resume_mime(path,&bytes)?.to_string();
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok((b64, filename, mime))
 }
@@ -748,106 +745,105 @@ async fn wait_until_element_present(
     }
 }
 
-async fn send_image_in_chat(
-    state: &Arc<AppState>,
-    tab_id: u64,
-    img_payload: &(String, String, String),
-) -> bool {
-    let (b64, filename, mime) = img_payload;
-    let res = state
-        .bridge
-        .call(
-            "upload_image",
-            json!({
-                "tab_id": tab_id,
-                "base64": b64,
-                "filename": filename,
-                "mime_type": mime
-            }),
-            20,
-        )
-        .await;
-
-    if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-        state
-            .push_log("ok", format!("图片简历 {} 已触发上传", filename))
-            .await;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        return true;
+fn require_chat_status(response: &Value, expected: &str) -> Result<(), String> {
+    if response["ok"] == true && response["status"] == expected {
+        Ok(())
+    } else {
+        Err(response["error"].as_str().unwrap_or("没有收到聊天页面确认").to_owned())
     }
-
-    if !res.get("not_found").and_then(|v| v.as_bool()).unwrap_or(false) {
-        state
-            .push_log(
-                "warn",
-                format!(
-                    "图片发送失败: {}",
-                    res.get("error").and_then(|v| v.as_str()).unwrap_or("未知错误")
-                ),
-            )
-            .await;
-        return false;
-    }
-
-    state
-        .push_log("info", "当前打招呼层未找到图片控件，尝试切换完整聊天页重发...")
-        .await;
-    let _ = state
-        .bridge
-        .call(
-            "query_selector",
-            json!({ "tab_id": tab_id, "selector": "i.icon-close", "action": "click" }),
-            5,
-        )
-        .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let _ = state
-        .bridge
-        .call(
-            "query_selector",
-            json!({
-                "tab_id": tab_id,
-                "selector": "a.btn-startchat, a.op-btn-chat",
-                "action": "click"
-            }),
-            5,
-        )
-        .await;
-
-    for _ in 0..10 {
-        if state.should_stop() {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let retry = state
-            .bridge
-            .call(
-                "upload_image",
-                json!({
-                    "tab_id": tab_id,
-                    "base64": b64,
-                    "filename": filename,
-                    "mime_type": mime
-                }),
-                20,
-            )
-            .await;
-        if retry.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            state
-                .push_log("ok", format!("完整聊天页图片 {} 已触发上传", filename))
-                .await;
-            tokio::time::sleep(Duration::from_millis(2500)).await;
-            return true;
-        }
-    }
-
-    state
-        .push_log("warn", "完整聊天页仍未找到图片上传控件，已跳过发图。")
-        .await;
-    false
 }
 
-/// 阶段 1：按 城市 -> 关键词 依次采集（支持单平台或作为多平台并发中的独立异步任务）
+enum BossSendOutcome { Sent, AlreadyContacted }
+
+/// First contact can open a text-only dialog inside the vacancy. The same
+/// vacancy then offers "继续沟通". Only that button may be clicked on the
+/// second pass, and always before preparing any text or file.
+async fn enter_boss_full_chat(
+    state: &Arc<AppState>,
+    tab_id: u64,
+    job: &JobItem,
+    graduation_year: Option<u16>,
+) -> Result<(), String> {
+    if !wait_if_paused(state).await { return Err("已停止，未刷新职位。".into()); }
+    state.push_log("info", "检测到首次沟通弹窗，尚未输入或发送。正在刷新同一职位，等待“继续沟通”。").await;
+    let refresh = state.bridge.call("boss_refresh_detail", json!({
+        "tab_id":tab_id, "url":job.url
+    }), 20).await;
+    require_chat_status(&refresh, "refreshed")
+        .map_err(|e|format!("未能切换到完整聊天页。{e}"))?;
+    if wait_if_login_or_risk_challenge(state, tab_id, "boss", true).await.is_none() {
+        return Err("检查职位时已停止。".into());
+    }
+    let mut request = json!({
+        "tab_id":tab_id, "platform":"boss", "url":job.url, "require_reopen":true,
+        "graduation_year":graduation_year, "title":job.title, "cohort_hint":job.cohort_hint
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if !wait_if_paused(state).await { return Err("已停止，未点击继续沟通。".into()); }
+        let check = state.bridge.call("check_job", request.clone(), 4).await;
+        if check["ok"] == true && check["status"] == "ready" && check["reopen"] == true {
+            break;
+        }
+        if (check["ok"] == true && check["status"] != "loading") || Instant::now() >= deadline {
+            return Err("未确认同一职位的“继续沟通”按钮，不会再次发起沟通。".into());
+        }
+        tokio::time::sleep(Duration::from_millis(450)).await;
+    }
+    if !wait_if_paused(state).await { return Err("已停止，未点击继续沟通。".into()); }
+    request["click"] = json!(true);
+    let clicked = state.bridge.call("check_job", request, 6).await;
+    if clicked["ok"] != true || clicked["status"] != "clicked" || clicked["reopen"] != true {
+        return Err("继续沟通按钮或页面已变化，未发送。".into());
+    }
+    let editor = wait_until_element_present(
+        state, tab_id, ".chat-conversation #chat-input, .chat-conversation textarea.input-area",
+        "完整聊天页的输入框", "", 10, None,
+    ).await;
+    if editor.is_none() {
+        return Err("点击继续沟通后未找到完整聊天页，未发送。".into());
+    }
+    state.push_log("info", "已从首次弹窗进入完整聊天页，正在核对公司、岗位和聊天记录。").await;
+    Ok(())
+}
+
+/// Only proceed to the next action after the extension sees the matching outgoing message.
+async fn send_boss_messages(
+    state: &Arc<AppState>,
+    tab_id: u64,
+    greeting: &str,
+    image: Option<&(String, String, String)>,
+    job: &JobItem,
+) -> Result<BossSendOutcome, String> {
+    if greeting.trim().is_empty() && image.is_none() {
+        return Err("已打开过聊天，但未配置招呼语或图片，未发送。".into());
+    }
+    if !wait_if_paused(state).await { return Err("发送前已停止".into()); }
+    let prepared = state.bridge.call("boss_prepare", json!({
+        "tab_id":tab_id, "text":greeting, "reopen":true, "title":job.title, "company":job.company
+    }), 19).await;
+    if prepared["ok"] == true && prepared["status"] == "contacted" {
+        return Ok(BossSendOutcome::AlreadyContacted);
+    }
+    require_chat_status(&prepared, "prepared").map_err(|e|format!("准备招呼语失败，未点击发送。{e}"))?;
+    if !greeting.trim().is_empty() {
+        if !wait_if_paused(state).await { return Err("未点击发送，任务已停止".into()); }
+        let sent = state.bridge.call("boss_send_text",json!({"tab_id":tab_id}),15).await;
+        require_chat_status(&sent, "text_seen").map_err(|e|format!("招呼语未确认，未发送图片。{e}"))?;
+        state.push_log("ok","已在当前会话中看到新发出的招呼语。").await;
+    }
+    if let Some((b64,filename,mime)) = image {
+        if !wait_if_paused(state).await { return Err("图片发送前已停止，请核对文字记录".into()); }
+        let uploaded = state.bridge.call("boss_send_image",json!({
+            "tab_id":tab_id,"base64":b64,"filename":filename,"mime_type":mime
+        }), 24).await;
+        let prior = if greeting.trim().is_empty() { "" } else { "已看到招呼语，请勿重复发送。" };
+        require_chat_status(&uploaded,"image_seen").map_err(|e|format!("{prior}图片简历未确认。{e}"))?;
+        state.push_log("ok","已在当前会话中看到新发出的图片简历。").await;
+    }
+    Ok(BossSendOutcome::Sent)
+}
+
 pub async fn collect_all_keywords(
     state: Arc<AppState>,
     cfg: DeliverConfig,
@@ -859,6 +855,10 @@ pub async fn collect_all_keywords(
         return Err("请至少填写一个岗位搜索关键词".to_string());
     }
     let cities = effective_cities(platform, &cfg);
+    if let Some(y) = cfg.graduation_year {
+        state.push_platform_log(platform,multi_mode,"info",
+            format!("只跳过明确限定在 {y} 届之前的岗位。未注明届别的岗位会保留。")).await;
+    }
     let per_kw = cfg.per_keyword_count.max(1);
     let open_active = !cfg.background_tab && !multi_mode;
     let mut search_tab_id: Option<u64> = None;
@@ -971,6 +971,7 @@ pub async fn collect_all_keywords(
                             json!({
                                 "tab_id": tab_id,
                                 "target": remaining,
+                                "graduation_year": cfg.graduation_year,
                                 "platform": "shixiseng",
                                 "single_page": true
                             }),
@@ -992,7 +993,7 @@ pub async fn collect_all_keywords(
                             .await;
                         break;
                     }
-                    if res.get("ext_version").is_none() {
+                    if res["ext_version"] != crate::EXPECTED_EXT_VERSION {
                         state
                             .push_log(
                                 "error",
@@ -1002,11 +1003,15 @@ pub async fn collect_all_keywords(
                         break;
                     }
 
+                    if let Some(y) = cfg.graduation_year && res["filtered_year"] != y {
+                        return Err("未能核对毕业届别，本组未保存。请刷新扩展后重试。".into());
+                    }
                     let mut batch: Vec<JobItem> = Vec::new();
                     if let Some(arr) = res.get("jobs").and_then(|v| v.as_array()) {
                         for item in arr {
                             if let Some(url) = item.get("url").and_then(|v| v.as_str()) {
                                 batch.push(JobItem {
+                                    cohort_hint: item["cohort_hint"].as_str().unwrap_or("").to_string(),
                                     url: url.to_string(),
                                     title: item
                                         .get("title")
@@ -1036,6 +1041,7 @@ pub async fn collect_all_keywords(
                     }
 
                     if batch.is_empty() {
+                        if res["scanned"].as_u64().unwrap_or(0) > 0 { continue; }
                         break; // 换页后无岗位，直接结束该关键词翻页
                     }
 
@@ -1148,7 +1154,7 @@ pub async fn collect_all_keywords(
                 .bridge
                 .call(
                     "collect_jobs",
-                    json!({ "tab_id": tab_id, "target": per_kw, "platform": platform, "keyword": kw }),
+                    json!({ "tab_id": tab_id, "target": per_kw, "graduation_year": cfg.graduation_year, "platform": platform, "keyword": kw }),
                     timeout_secs,
                 )
                 .await;
@@ -1156,7 +1162,7 @@ pub async fn collect_all_keywords(
             // 通用扩展版本检查：避免浏览器加载了旧目录扩展导致静默返回 0 条
             if platform == "job51" || platform == "zhilian" || platform == "nowcoder" {
                 let ver = res.get("ext_version").and_then(|v| v.as_str()).unwrap_or("");
-                if ver.is_empty() || ((platform == "job51" || platform == "zhilian") && ver < "0.2.9") {
+                if ver != crate::EXPECTED_EXT_VERSION {
                     state
                         .push_log(
                             "error",
@@ -1170,12 +1176,16 @@ pub async fn collect_all_keywords(
                 }
             }
 
+            if let Some(y) = cfg.graduation_year && res["filtered_year"] != y {
+                return Err("未能核对毕业届别，本组未保存。请刷新扩展后重试。".into());
+            }
             let mut batch: Vec<JobItem> = Vec::new();
             if let Some(arr) = res.get("jobs").and_then(|v| v.as_array()) {
                 for item in arr {
                     if let Some(url) = item.get("url").and_then(|v| v.as_str()) {
                         let raw_salary = item.get("salary").and_then(|v| v.as_str()).unwrap_or("");
                         batch.push(JobItem {
+                            cohort_hint: item["cohort_hint"].as_str().unwrap_or("").to_string(),
                             url: url.to_string(),
                             title: item
                                 .get("title")
@@ -1417,9 +1427,9 @@ async fn deliver_single_liepin_job(state: &Arc<AppState>, tab_id: u64) -> bool {
     }
 
     state
-        .push_log("warn", "点击「发简历」后未检测到「立即投递」确认按钮，已按完成处理并继续。")
+        .push_log("warn", "没有找到「立即投递」确认按钮，请到平台核实。")
         .await;
-    true
+    false
 }
 
 /// 实习僧单岗位投递流程：
@@ -1515,10 +1525,13 @@ async fn deliver_single_shixiseng_job(state: &Arc<AppState>, tab_id: u64) -> boo
         tokio::time::sleep(Duration::from_millis(800)).await;
     }
 
-    true
+    false
 }
 
 enum Job51DeliverOutcome {
+    Closed,
+    Cohort,
+    Contacted,
     Delivered,
     Skipped,
     DailyLimit,
@@ -1531,6 +1544,8 @@ async fn deliver_job51_search_card(
     state: &Arc<AppState>,
     tab_id: u64,
     job_id: &str,
+    graduation_year: Option<u16>,
+    cohort_hint: &str,
     title: &str,
     company: &str,
     target_page: usize,
@@ -1543,6 +1558,7 @@ async fn deliver_job51_search_card(
                 json!({
                     "tab_id": tab_id,
                     "job_id": job_id,
+                    "graduation_year":graduation_year, "cohort_hint":cohort_hint,
                     "title": title,
                     "company": company,
                     "target_page": target_page
@@ -1574,20 +1590,22 @@ async fn deliver_job51_search_card(
         let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
         match status {
             "applied" => return Job51DeliverOutcome::Delivered,
+            "cohort" => return Job51DeliverOutcome::Cohort,
+            "closed" => return Job51DeliverOutcome::Closed,
             "already_applied" => {
                 state
-                    .push_log("info", "该岗位在 51job 已申请，已同步写入去重库并跳过。")
+                    .push_log("info", "该岗位在 51job 已申请，已跳过。")
                     .await;
-                return Job51DeliverOutcome::Delivered;
+                return Job51DeliverOutcome::Contacted;
             }
             "external_only" => {
                 state
                     .push_log(
                         "info",
-                        "该岗位需跳转应届生或企业外部招聘平台单独申请，已立即关闭弹窗并跳过。",
+                        "该岗位需跳转应届生或企业外部招聘平台单独申请，请手动确认。",
                     )
                     .await;
-                return Job51DeliverOutcome::Delivered;
+                return Job51DeliverOutcome::Skipped;
             }
             "daily_limit" => {
                 state
@@ -1726,6 +1744,8 @@ async fn deliver_zhilian_search_card(
     state: &Arc<AppState>,
     tab_id: u64,
     job_id: &str,
+    graduation_year: Option<u16>,
+    cohort_hint: &str,
     title: &str,
     company: &str,
 ) -> Job51DeliverOutcome {
@@ -1737,6 +1757,7 @@ async fn deliver_zhilian_search_card(
                 json!({
                     "tab_id": tab_id,
                     "job_id": job_id,
+                    "graduation_year":graduation_year, "cohort_hint":cohort_hint,
                     "title": title,
                     "company": company
                 }),
@@ -1753,7 +1774,7 @@ async fn deliver_zhilian_search_card(
                 state
                     .push_log(
                         "error",
-                        "检测到浏览器中加载的扩展版本过旧，不支持新版智联右侧面板直投！请刷新扩展至 0.2.9。",
+                        "检测到浏览器中加载的扩展版本过旧，不支持新版智联右侧面板直投！请重新加载程序目录下的扩展并刷新招聘页。",
                     )
                     .await;
                 return Job51DeliverOutcome::Abort;
@@ -1767,11 +1788,13 @@ async fn deliver_zhilian_search_card(
         let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
         match status {
             "applied" => return Job51DeliverOutcome::Delivered,
+            "cohort" => return Job51DeliverOutcome::Cohort,
+            "closed" => return Job51DeliverOutcome::Closed,
             "already_applied" => {
                 state
-                    .push_log("info", "该岗位在智联招聘已投递，已同步写入去重库并跳过。")
+                    .push_log("info", "该岗位在智联招聘已投递，已跳过。")
                     .await;
-                return Job51DeliverOutcome::Delivered;
+                return Job51DeliverOutcome::Contacted;
             }
             "daily_limit" => {
                 state
@@ -2059,14 +2082,14 @@ pub async fn deliver_queue(
 ) -> Result<(), String> {
     let platform = normalize_platform(&cfg.platform);
     let open_active = !cfg.background_tab && !multi_mode;
-    let pending = state.db.list_pending_jobs(platform)?;
+    let pending = state.db.selected_jobs(platform, &cfg.delivery_ids)?;
     if pending.is_empty() {
         state
             .push_platform_log(
                 platform,
                 multi_mode,
                 "info",
-                "当前平台数据库中暂无待投递岗位，请先执行采集。",
+                "所选岗位已不在待投列表，请刷新后查看。",
             )
             .await;
         return Ok(());
@@ -2112,7 +2135,7 @@ pub async fn deliver_queue(
                     multi_mode,
                     "warn",
                     format!(
-                        "今日已投递 {}/{} 个岗位，已达到每日上限。剩余 {} 个待投岗位已保留在队列中，次日可直接点击“仅投递队列”继续。",
+                        "今日已投递 {}/{} 个岗位，已达到每日上限。剩余 {} 个待投岗位已保留在队列中，请次日重新选择要投递的岗位。",
                         delivered_today, cfg.daily_limit, remaining_pending
                     ),
                 )
@@ -2180,6 +2203,7 @@ pub async fn deliver_queue(
                             ),
                         )
                         .await;
+                    state.db.set_aside(platform, &job.url, "review")?;
                     continue;
                 }
                 let tid = open_res.get("tab_id").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2208,6 +2232,7 @@ pub async fn deliver_queue(
                             )
                             .await;
                         if !reopen.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            state.db.set_aside(platform, &job.url, "review")?;
                             continue;
                         }
                         let new_tid = reopen.get("tab_id").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2232,8 +2257,59 @@ pub async fn deliver_queue(
             break;
         }
 
+        if !wait_if_paused(&state).await { break; }
+        let mut aside = "review";
+        let mut closed_label = None;
+        let mut reopen = false;
+        let mut existing_message = false;
+        let mut ready = in_page_search_url.is_some();
+        if !ready {
+            // Only a positive result allows the first interaction. Never accept a stale tab.
+            for _ in 0..8 {
+                if !wait_if_paused(&state).await { break; }
+                let res = state.bridge.call("check_job", json!({
+                    "tab_id": tab_id, "platform": platform, "url": job.url,
+                    "graduation_year":cfg.graduation_year, "title":job.title, "cohort_hint":job.cohort_hint
+                }), 4).await;
+                match res.get("status").and_then(Value::as_str) {
+                    Some("ready") if res["ok"] == true => {
+                        ready = true;
+                        reopen = res["reopen"] == true;
+                        break;
+                    }
+                    Some("cohort") => { aside="cohort"; break; }
+                    Some("closed") if res["ok"] == true => {
+                        if platform == "boss" {
+                            let Some(label) = res["closed_label"].as_str().filter(|s| !s.is_empty()) else { break };
+                            // A partially rendered page can still show an outdated job status.
+                            // Confirm with a second read-only check, never retry a click.
+                            tokio::time::sleep(Duration::from_millis(550)).await;
+                            if !wait_if_paused(&state).await { break; }
+                            let again = state.bridge.call("check_job", json!({
+                                "tab_id": tab_id, "platform": platform, "url": job.url
+                            }), 4).await;
+                            if again["ok"] != true || again["status"] != "closed" || again["closed_label"] != label {
+                                break;
+                            }
+                            closed_label = Some(label.to_owned());
+                        }
+                        aside = "closed";
+                        break;
+                    }
+                    Some("contacted") => { aside = "contacted"; break; }
+                    Some("review") => {
+                        closed_label = res["closed_label"].as_str().map(str::to_owned);
+                        break;
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(450)).await,
+                }
+            }
+        }
+        if !wait_if_paused(&state).await { break; }
         let mut stop_delivery_loop = false;
-        let mut delivered_ok = if state.is_manual_resolved() {
+        let mut delivered_ok = if !ready {
+            false
+        } else if state.is_manual_resolved() {
             true
         } else if platform == "liepin" {
             deliver_single_liepin_job(&state, tab_id).await
@@ -2241,8 +2317,11 @@ pub async fn deliver_queue(
             deliver_single_shixiseng_job(&state, tab_id).await
         } else if platform == "job51" {
             if let Some((_, ref jid, page_num)) = job51_card_target {
-                match deliver_job51_search_card(&state, tab_id, jid, &job.title, &job.company, page_num).await {
+                match deliver_job51_search_card(&state, tab_id, jid, cfg.graduation_year, &job.cohort_hint, &job.title, &job.company, page_num).await {
                     Job51DeliverOutcome::Delivered => true,
+                    Job51DeliverOutcome::Cohort => { aside = "cohort"; false }
+                    Job51DeliverOutcome::Closed => { aside = "closed"; false }
+                    Job51DeliverOutcome::Contacted => { aside = "contacted"; false }
                     Job51DeliverOutcome::Skipped => false,
                     Job51DeliverOutcome::DailyLimit | Job51DeliverOutcome::Abort => {
                         stop_delivery_loop = true;
@@ -2254,8 +2333,11 @@ pub async fn deliver_queue(
             }
         } else if platform == "zhilian" {
             if let Some((_, ref jid)) = zhilian_card_target {
-                match deliver_zhilian_search_card(&state, tab_id, jid, &job.title, &job.company).await {
+                match deliver_zhilian_search_card(&state, tab_id, jid, cfg.graduation_year, &job.cohort_hint, &job.title, &job.company).await {
                     Job51DeliverOutcome::Delivered => true,
+                    Job51DeliverOutcome::Cohort => { aside = "cohort"; false }
+                    Job51DeliverOutcome::Closed => { aside = "closed"; false }
+                    Job51DeliverOutcome::Contacted => { aside = "contacted"; false }
                     Job51DeliverOutcome::Skipped => false,
                     Job51DeliverOutcome::DailyLimit | Job51DeliverOutcome::Abort => {
                         stop_delivery_loop = true;
@@ -2268,112 +2350,78 @@ pub async fn deliver_queue(
         } else if platform == "nowcoder" {
             deliver_single_nowcoder_job(&state, tab_id).await
         } else {
-            let chat_btn_selector = "a.btn-startchat, a.op-btn-chat";
-            let btn_found = wait_until_element_present(
-                &state,
-                tab_id,
-                chat_btn_selector,
-                "立即沟通/继续沟通按钮",
-                "",
-                8,
-                None,
-            )
-            .await;
+            // The extension validates the URL, button and closing notices again in the click handler.
+            let check = state.bridge.call("check_job", json!({
+                "tab_id":tab_id, "platform":platform, "url":job.url, "click":true,
+                "graduation_year":cfg.graduation_year, "title":job.title, "cohort_hint":job.cohort_hint
+            }), 6).await;
+            if check["ok"] == true && check["status"] == "clicked" {
+                reopen |= check["reopen"] == true;
+                if reopen {
+                    state.push_log("info", "岗位已有聊天窗口，正在核对公司、岗位和聊天记录。").await;
+                }
+                let chat_input_selector =
+                    "div#chat-input.chat-input[contenteditable='true'], #chat-input, textarea.input-area";
+                let greet_confirm = ".greet-boss-dialog .greet-boss-footer a.sure-btn";
+                let input_found = wait_until_element_present(
+                    &state,
+                    tab_id,
+                    chat_input_selector,
+                    "聊天输入框",
+                    "",
+                    10,
+                    Some(greet_confirm),
+                )
+                .await;
 
-            if let Some(ref btn_info) = btn_found
-                && wait_if_paused(&state).await
-            {
-                let btn_txt = btn_info.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                if btn_txt.contains("继续沟通") {
-                    state
-                        .push_platform_log(
-                            platform,
-                            multi_mode,
-                            "info",
-                            "该岗位在 BOSS直聘已显示「继续沟通」，已同步写入去重库并跳过。",
-                        )
-                        .await;
+                if state.is_manual_resolved() {
                     true
                 } else {
-                    let _ = state
-                        .bridge
-                        .call(
-                            "query_selector",
-                            json!({
-                                "tab_id": tab_id,
-                                "selector": chat_btn_selector,
-                                "action": "click"
-                            }),
-                            10,
-                        )
-                        .await;
-
-                    let chat_input_selector =
-                        "div#chat-input.chat-input[contenteditable='true'], #chat-input, textarea.input-area";
-                    let greet_confirm = ".greet-boss-dialog .greet-boss-footer a.sure-btn";
-                    let input_found = wait_until_element_present(
-                        &state,
-                        tab_id,
-                        chat_input_selector,
-                        "聊天输入框",
-                        "",
-                        10,
-                        Some(greet_confirm),
-                    )
-                    .await;
-
-                    if input_found.is_some() && wait_if_paused(&state).await {
-                        if !cfg.greeting.trim().is_empty() {
-                            let _ = state
-                                .bridge
-                                .call(
-                                    "query_selector",
-                                    json!({
-                                        "tab_id": tab_id,
-                                        "selector": chat_input_selector,
-                                        "action": "type",
-                                        "text": cfg.greeting
-                                    }),
-                                    10,
-                                )
-                                .await;
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                            let _ = state
-                                .bridge
-                                .call(
-                                    "query_selector",
-                                    json!({
-                                        "tab_id": tab_id,
-                                        "selector": "button[type='send'], button.btn-send, .btn-send",
-                                        "action": "click"
-                                    }),
-                                    10,
-                                )
-                                .await;
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+                    let result = async {
+                        let editor = input_found.ok_or("未找到聊天输入框，未发送招呼语或图片。")?;
+                        let url = editor["url"].as_str().unwrap_or_default();
+                        if url.starts_with("https://www.zhipin.com/job_detail/") {
+                            if reopen {
+                                return Err("点击继续沟通后仍然显示职位弹窗，未发送。".to_owned());
+                            }
+                            enter_boss_full_chat(&state,tab_id,&job,cfg.graduation_year).await?;
                         }
-
-                        if let Some(ref payload) = img_payload {
-                            send_image_in_chat(&state, tab_id, payload).await;
+                        send_boss_messages(&state,tab_id,&cfg.greeting,img_payload.as_ref(),&job).await
+                    }.await;
+                    match result {
+                        Ok(BossSendOutcome::Sent) => true,
+                        Ok(BossSendOutcome::AlreadyContacted) => {
+                            existing_message = true;
+                            aside = "contacted";
+                            false
                         }
-                        true
-                    } else {
-                        false
+                        Err(reason) => {
+                            state.db.set_aside(platform,&job.url,"review")?;
+                            state.refresh_counts_for(platform).await;
+                            return Err(format!(
+                                "[{seq}/{total}] {} · {}。{reason} 本次已停止，聊天页已保留，当前岗位已移至待核实，后续岗位未处理。",
+                                job.company,job.title
+                            ));
+                        }
                     }
                 }
             } else {
+                closed_label = check["closed_label"].as_str().map(str::to_owned);
+                if check["status"] == "cohort" { aside = "cohort"; }
+                // A change from ready to closed between checks is inconclusive. Leave it for review.
+                if check["status"] == "contacted" { aside = "contacted"; }
                 false
             }
         };
 
         let resolved_manually = state.take_manual_resolved();
-        if resolved_manually {
+        if resolved_manually && ready {
             delivered_ok = true;
             stop_delivery_loop = false;
         }
 
         if delivered_ok {
-            let _ = state.db.mark_delivered(platform, &job.url);
+            state.db.mark_delivered(platform, &job.url)?;
             {
                 let mut st = state.status.lock().await;
                 st.session_success += 1;
@@ -2391,7 +2439,7 @@ pub async fn deliver_queue(
                         "[{}/{}] {}：{} | {}{}",
                         seq,
                         total,
-                        if resolved_manually { "已手动确认解决并记为投递完成" } else { "投递完成" },
+                        if resolved_manually && ready { "手动确认已投递" } else { "已执行投递，请在平台核对结果" },
                         job.title,
                         job.company,
                         salary_display
@@ -2399,40 +2447,23 @@ pub async fn deliver_queue(
                 )
                 .await;
         } else if !stop_delivery_loop && !state.should_stop() {
-            // 投递未成功：累计失败计数；前 2 次继续保留在「待投岗位」中，第 3 次仍失败则自动删除
-            match state.db.record_delivery_failure(platform, &job.url, 3) {
-                Ok((count, true)) => {
-                    state.add_platform_delivered(platform, 0).await;
-                    if !multi_mode {
-                        state.refresh_counts_for(platform).await;
-                    }
-                    state
-                        .push_platform_log(
-                            platform,
-                            multi_mode,
-                            "warn",
-                            format!(
-                                "[{}/{}] 该岗位已连续 {} 次投递失败，已自动从「待投岗位」中删除：{} | {}",
-                                seq, total, count, job.title, job.company
-                            ),
-                        )
-                        .await;
-                }
-                Ok((count, false)) => {
-                    state
-                        .push_platform_log(
-                            platform,
-                            multi_mode,
-                            "warn",
-                            format!(
-                                "[{}/{}] 投递未成功（累计失败 {}/3 次，继续保留在「待投岗位」中，满 3 次自动删除）：{} | {}",
-                                seq, total, count, job.title, job.company
-                            ),
-                        )
-                        .await;
-                }
-                Err(_) => {}
-            }
+            state.db.set_aside(platform, &job.url, aside)?;
+            state.add_platform_delivered(platform, 0).await;
+            state.refresh_counts_for(platform).await;
+            let label = match aside {
+                "cohort" => "招聘要求限定了更早的毕业届别，已跳过",
+                "closed" => "招聘已结束，已跳过",
+                "contacted" if existing_message => "聊天记录中已有你发出的消息，已跳过，未重复发送",
+                "contacted" => "已沟通或已申请，已跳过",
+                _ => "无法确认岗位或投递结果，已移至待核实，请先到平台查看",
+            };
+            let detail = match (aside, closed_label) {
+                ("closed", Some(text)) => format!("（岗位状态显示“{text}”）"),
+                ("review", Some(text)) => format!("（曾显示“{text}”，但沟通按钮可用或状态有变化）"),
+                _ => String::new(),
+            };
+            state.push_platform_log(platform, multi_mode, "warn",
+                format!("[{seq}/{total}] {label}{detail} · {} · {}", job.company, job.title)).await;
         }
 
         if stop_delivery_loop {
@@ -2469,11 +2500,7 @@ async fn run_single_platform_pipeline(
     let result = match mode.as_str() {
         "collect" => collect_all_keywords(state.clone(), cfg, multi_mode).await,
         "deliver" => deliver_queue(state.clone(), cfg, multi_mode).await,
-        _ => match collect_all_keywords(state.clone(), cfg.clone(), multi_mode).await {
-            Ok(_) if !state.should_stop() => deliver_queue(state.clone(), cfg, multi_mode).await,
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        },
+        _ => Err("请选择采集或投递任务".into()),
     };
 
     match &result {
@@ -2498,7 +2525,6 @@ async fn run_single_platform_pipeline(
 }
 
 pub async fn run_job_mode(state: Arc<AppState>, cfg: DeliverConfig, mode: String) {
-    state.stop_flag.store(false, Ordering::SeqCst);
     state.pause_flag.store(false, Ordering::SeqCst);
     state
         .skip_on_error_flag
@@ -2515,9 +2541,16 @@ pub async fn run_job_mode(state: Arc<AppState>, cfg: DeliverConfig, mode: String
     if targets.len() <= 1 {
         let mut single_cfg = cfg;
         single_cfg.platform = targets[0].to_string();
+        let mode_is_delivery = mode == "deliver";
         let res = run_single_platform_pipeline(state.clone(), single_cfg, mode, false).await;
         if res.is_ok() && !state.should_stop() {
-            state.push_log("ok", "当前任务已全部完成。").await;
+            if mode_is_delivery {
+                let count = state.status.lock().await.session_success;
+                let level = if count == 0 { "warn" } else { "ok" };
+                state.push_log(level, format!("本批结束，程序记录完成 {count} 个。已跳过和待核实的岗位不计入完成数。")).await;
+            } else {
+                state.push_log("ok","采集结束，请在待投岗位中查看。").await;
+            }
         }
     } else {
         let names: Vec<&str> = targets.iter().map(|p| platform_label(p)).collect();

@@ -2,77 +2,82 @@
  * background.js —— 扩展的“接线员”（运行在浏览器后台 Service Worker 中）
  *
  * 它的职责只有两件事：
- * 1. 主动通过 WebSocket 连接本地 Python 程序（ws://127.0.0.1:8765）
- * 2. 收到 Python 发来的 JSON 指令后，转发给当前打开的网页（content.js），再把结果传回 Python
+ * 1. 主动通过 WebSocket 连接本地 求职助手 程序（ws://127.0.0.1:8775）
+ * 2. 收到 求职助手 发来的 JSON 指令后，转发给当前打开的网页（content.js），再把结果传回 求职助手
  *
  * 注意：background.js 自己碰不到网页里的按钮和文字，必须靠 chrome.tabs.sendMessage 委托 content.js 去干活。
  */
 
-const WS_URL = "ws://127.0.0.1:8765"; // 本地 Python 服务地址（127.0.0.1 表示仅限本机访问）
-let ws = null;                        // 保存当前的 WebSocket 连接对象
-let reconnectTimer = null;            // 断线重连定时器，防止重复创建多个连接
+// The executable generates this file locally. Never distribute a paired directory.
+importScripts("pairing.js");
+let ws = null, reconnectTimer = null, paired = false;
+const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const encode = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+const signingKey = crypto.subtle.importKey("raw", bytes(PAIR_KEY),
+  {name:"HMAC",hash:"SHA-256"}, false, ["sign","verify"]);
 
-/**
- * 建立与本地 Python 的 WebSocket 连接
- * 无论你先开 Chrome 还是先开 Python，断线后每 2 秒会自动重试连接
- */
-function connectToPython() {
-  // 如果已经在连接中或已连接，就不重复连接
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-    return;
-  }
-
-  try {
-    ws = new WebSocket(WS_URL);
-  } catch (err) {
-    scheduleReconnect();
-    return;
-  }
-
-  // 连接成功回调
-  ws.onopen = () => {
-    console.log("[MiniAgent] 已连接到本地 Python:", WS_URL);
-    // 刚连上时主动发一个 hello 消息，方便 Python 终端立刻打印提示
-    safeSend({ type: "hello", client: "mini-chrome-agent" });
-  };
-
-  // 核心入口：每当收到本地 Python 发来的一条指令，就触发这里
-  ws.onmessage = async (event) => {
-    let req;
+function connectToApp() {
+  if (ws) return;
+  let socket;
+  try { socket = new WebSocket(WS_URL); }
+  catch { scheduleReconnect(); return; }
+  ws = socket;
+  let step = "challenge", server, client;
+  const proof = role => new TextEncoder().encode(["JobDeliver/v1",role,server,client].join("/"));
+  const timeout = setTimeout(() => socket.close(), 6000);
+  socket.onmessage = async event => {
+    if (ws !== socket) return;
     try {
-      req = JSON.parse(event.data); // 把 JSON 字符串还原成 JS 对象，例如 { id: 1, cmd: "observe" }
-    } catch {
-      return;
+      if (step === "challenge") {
+        step = "signing";
+        server = event.data;
+        if (server.length !== 44 || bytes(server).length !== 32) throw Error();
+        client = encode(crypto.getRandomValues(new Uint8Array(32)));
+        const tag = await crypto.subtle.sign("HMAC", await signingKey, proof("extension"));
+        step = "verify";
+        socket.send(client+"."+encode(tag));
+        return;
+      }
+      if (step === "verify") {
+        step = "verifying";
+        if (event.data.length !== 44 ||
+            !await crypto.subtle.verify("HMAC", await signingKey, bytes(event.data), proof("app"))) throw Error();
+        if (ws !== socket) return;
+        clearTimeout(timeout);
+        step = "ready";
+        paired = true;
+        socket.send(JSON.stringify({type:"hello",client:"JobDeliver"}));
+        return;
+      }
+      if (step !== "ready") throw Error();
+      const req = JSON.parse(event.data);
+      const result = await handleCommand(req);
+      if (socket === ws) safeSend({id:req.id,...result});
+    } catch { socket.close(); }
+  };
+  socket.onclose = () => {
+    clearTimeout(timeout);
+    if (ws === socket) {
+      ws = null;
+      paired = false;
+      scheduleReconnect();
     }
-
-    // 执行指令并拿到结果，然后把同一个 req.id 原样带回去，让 Python 知道这是哪条指令的回包
-    const result = await handleCommand(req);
-    safeSend({ id: req.id, ...result });
   };
-
-  // 连接断开或出错时，2 秒后自动重连
-  ws.onclose = () => {
-    ws = null;
-    scheduleReconnect();
-  };
-  ws.onerror = () => {
-    // onerror 之后浏览器会自动触发 onclose，这里只需安静关闭即可
-    ws?.close();
-  };
+  socket.onerror = () => socket.close();
 }
 
-/** 安排 2 秒后重新连接 Python */
+/** 安排 2 秒后重新连接 求职助手 */
 function scheduleReconnect() {
   if (reconnectTimer) return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    connectToPython();
+    connectToApp();
   }, 2000);
 }
 
-/** 安全发送 JSON 给 Python（只有在连接打开时才发，避免报错） */
+/** 安全发送 JSON 给 求职助手（只有在连接打开时才发，避免报错） */
 function safeSend(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (paired && ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj));
   }
 }
@@ -118,7 +123,7 @@ async function handleCommand(req) {
     if (req.cmd === "ext_info") {
       return {
         ok: true,
-        ext_version: "0.3.1",
+        ext_version: chrome.runtime.getManifest().version,
         extension_id: chrome.runtime.id
       };
     }
@@ -205,6 +210,13 @@ async function handleCommand(req) {
       return { ok: true };
     }
 
+    if (req.cmd === "boss_check_chat") {
+      const tabs = (await chrome.tabs.query({url:"https://www.zhipin.com/web/geek/chat*"}))
+        .filter(t=>new URL(t.url).pathname === "/web/geek/chat" && !t.discarded);
+      if (tabs.length !== 1) return {ok:false,error:"请只保留一个 BOSS 聊天页，并打开勾选岗位的会话。"};
+      return await sendToContentScript(tabs[0].id, req);
+    }
+
     // 确定目标标签页：优先使用指定的 req.tab_id，否则取当前激活标签页
     let tab;
     if (req.tab_id) {
@@ -234,7 +246,26 @@ async function handleCommand(req) {
       };
     }
 
+    // Refresh only this exact vacancy, once, before any text or image is sent.
+    if (req.cmd === "boss_refresh_detail") {
+      const target = new URL(req.url), live = new URL(tab.url);
+      if (!req.tab_id || target.origin !== "https://www.zhipin.com" ||
+          live.origin !== target.origin || live.pathname !== target.pathname ||
+          !live.pathname.startsWith("/job_detail/")) return {ok:false,error:"职位页面已切换"};
+      const guard = await chrome.tabs.sendMessage(tab.id,{cmd:"boss_verify_popup",url:req.url});
+      if (!guard?.ok || guard.status !== "first_popup") return guard || {ok:false,error:"弹窗未确认"};
+      await chrome.tabs.reload(tab.id);
+      await waitTabLoaded(tab.id);
+      return {ok:true,status:"refreshed"};
+    }
+
     // 网页级指令转发给目标标签页里的 content.js
+    // A lost response must never cause a second send.
+    if (req.cmd.startsWith("boss_") || (req.cmd === "check_job" && req.click)) {
+      if (!req.tab_id || new URL(tab.url).hostname !== "www.zhipin.com")
+        return {ok:false, error:"聊天标签页已切换"};
+      return await chrome.tabs.sendMessage(tab.id,req);
+    }
     return await sendToContentScript(tab.id, req);
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
@@ -254,7 +285,7 @@ async function sendToContentScript(tabId, req) {
     // 说明目标页面还没加载 content.js，立即动态注入一次
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["content.js"]
+      files: ["graduation.js", "content.js"]
     });
     return await chrome.tabs.sendMessage(tabId, req);
   }
@@ -313,12 +344,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
  * 每 20 秒发一个极轻量的 ping 包，既能保活连接，又不消耗任何页面资源。
  */
 setInterval(() => {
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (paired && ws && ws.readyState === WebSocket.OPEN) {
     safeSend({ type: "ping" });
   } else {
-    connectToPython();
+    connectToApp();
   }
 }, 20000);
 
-// 扩展启动时立即尝试连接本地 Python
-connectToPython();
+// 扩展启动时立即尝试连接本地 求职助手
+connectToApp();

@@ -4,7 +4,7 @@
 //! - 日志文件：    <exe同目录>\boss-deliver.log
 //! - SQLite 库：   <exe同目录>\boss-deliver.db
 //! - 扩展目录：    <exe同目录>\extension\
-//! - 浏览器缓存：  %LOCALAPPDATA%\BossAutoDeliver\browser_profile\（避免把数百 MB 缓存塞在 exe 同目录）
+//! - 浏览器缓存：  <exe同目录>\browser_profile
 
 use serde::Serialize;
 use std::fs;
@@ -49,21 +49,22 @@ pub fn resumes_dir() -> PathBuf {
     dir
 }
 
-/// 浏览器独立用户配置目录（放在 %LOCALAPPDATA%，保持 exe 目录整洁）
+/// 每个发行目录独立保存由程序启动的浏览器配置。
 pub fn browser_profile_root() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local).join("BossAutoDeliver").join("browser_profile")
-    } else {
-        exe_dir().join("browser_profile")
-    }
+    exe_dir().join("browser_profile")
 }
 
-/// 将内嵌的 3 个扩展文件释放到 <exe同目录>\extension\
-pub fn extract_embedded_extension() -> std::io::Result<PathBuf> {
+/// 将内嵌的 扩展文件和配对信息释放到 <exe同目录>\extension\
+pub fn extract_embedded_extension(access: &crate::LocalAccess) -> std::io::Result<PathBuf> {
     let ext_dir = exe_dir().join("extension");
     fs::create_dir_all(&ext_dir)?;
+    fs::write(ext_dir.join("pairing.js"), format!(
+        "const PAIR_KEY = '{}';\nconst WS_URL = 'ws://127.0.0.1:{}';\n",access.pairing,access.port-1
+    ))?;
+    fs::write(ext_dir.join("icon.png"), include_bytes!("../assets/jobdeliver.png"))?;
     fs::write(ext_dir.join("manifest.json"), MANIFEST_JSON)?;
     fs::write(ext_dir.join("background.js"), BACKGROUND_JS)?;
+    fs::write(ext_dir.join("graduation.js"), include_str!("../extension/graduation.js"))?;
     fs::write(ext_dir.join("content.js"), CONTENT_JS)?;
     Ok(ext_dir)
 }
@@ -101,8 +102,9 @@ pub fn detect_env_info() -> BrowserEnvInfo {
 }
 
 /// 尝试使用 --load-extension + 独立 --user-data-dir 拉起 Edge 或 Chrome
-pub fn launch_browser_with_extension(browser_kind: &str, start_url: &str) -> Result<String, String> {
-    let ext_dir = extract_embedded_extension().map_err(|e| format!("释放扩展文件失败: {}", e))?;
+pub fn launch_browser_with_extension(browser_kind: &str, start_url: &str, access: &crate::LocalAccess) -> Result<String, String> {
+    let ext_dir = extract_embedded_extension(access).map_err(|e| format!("释放扩展文件失败: {}", e))?;
+    if !matches!(browser_kind,"edge" | "chrome") { return Err("仅支持 Edge 或 Chrome".into()); }
     let profile_dir = browser_profile_root().join(browser_kind);
     fs::create_dir_all(&profile_dir).map_err(|e| format!("创建浏览器配置目录失败: {}", e))?;
 

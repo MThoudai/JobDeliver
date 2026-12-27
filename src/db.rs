@@ -19,15 +19,19 @@ pub const PLATFORM_LIEPIN: &str = "liepin";
 pub const PLATFORM_SHIXISENG: &str = "shixiseng";
 
 #[derive(Debug, Clone, Serialize)]
-pub struct PendingJobRow {
+pub struct JobRow {
     pub id: i64,
+    pub bucket: String,
+    pub area: String,
     pub url: String,
     pub title: String,
+    pub cohort_hint: String,
     pub company: String,
     pub salary: String,
     pub city_code: String,
     pub keyword: String,
     pub collected_at: String,
+    pub delivered_at: Option<String>,
     pub fail_count: i64,
 }
 
@@ -62,6 +66,15 @@ impl JobDb {
             );
             CREATE INDEX IF NOT EXISTS idx_jobs_platform_status ON jobs(platform, status);
 
+            CREATE TABLE IF NOT EXISTS company_rules (
+                word TEXT PRIMARY KEY COLLATE NOCASE
+            );
+            CREATE TEMP VIEW queue AS
+                SELECT jobs.*, CASE
+                    WHEN status != 'pending' THEN status
+                    WHEN EXISTS (SELECT 1 FROM company_rules WHERE instr(lower(company),lower(word))>0)
+                    THEN 'blocked' ELSE 'pending' END AS bucket
+                FROM jobs;
             CREATE TABLE IF NOT EXISTS kv_store (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -76,6 +89,12 @@ impl JobDb {
             [],
         );
 
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name='cohort_hint'",
+            [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if count == 0 {
+            conn.execute("ALTER TABLE jobs ADD COLUMN cohort_hint TEXT NOT NULL DEFAULT ''", [])
+                .map_err(|e| e.to_string())?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -123,8 +142,8 @@ impl JobDb {
             let mut stmt = tx
                 .prepare(
                     "INSERT OR IGNORE INTO jobs
-                     (platform, job_key, url, title, company, salary, area, city_code, keyword, status, collected_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
+                     (platform, job_key, url, title, company, salary, area, city_code, keyword, status, collected_at, cohort_hint)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11)",
                 )
                 .map_err(|e| e.to_string())?;
 
@@ -142,9 +161,14 @@ impl JobDb {
                         item.area,
                         item.city_code,
                         item.keyword,
-                        now
+                        now,
+                        item.cohort_hint
                     ])
                     .map_err(|e| e.to_string())?;
+                if changed == 0 && !item.cohort_hint.is_empty() {
+                    tx.execute("UPDATE jobs SET cohort_hint=?1 WHERE platform=?2 AND job_key=?3 AND status!='delivered'",
+                        params![item.cohort_hint,platform,key]).map_err(|e|e.to_string())?;
+                }
                 if changed > 0 {
                     inserted += 1;
                 }
@@ -156,19 +180,19 @@ impl JobDb {
     }
 
     /// 取出指定平台所有待投递（status = 'pending'）的岗位
-    pub fn list_pending_jobs(&self, platform: &str) -> Result<Vec<JobItem>, String> {
+    pub fn selected_jobs(&self, platform: &str, ids: &[i64]) -> Result<Vec<JobItem>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT url, title, company, salary, area, city_code, keyword
-                 FROM jobs
-                 WHERE platform = ?1 AND status = 'pending'
+                "SELECT url, title, company, salary, area, city_code, keyword, cohort_hint
+                 FROM queue
+                 WHERE platform = ?1 AND bucket = 'pending' AND id IN (SELECT value FROM json_each(?2))
                  ORDER BY id ASC",
             )
             .map_err(|e| e.to_string())?;
 
         let rows = stmt
-            .query_map(params![platform], |row| {
+            .query_map(params![platform, serde_json::json!(ids).to_string()], |row| {
                 let raw_salary: String = row.get(3)?;
                 Ok(JobItem {
                     url: row.get(0)?,
@@ -178,15 +202,14 @@ impl JobDb {
                     area: row.get(4)?,
                     city_code: row.get(5)?,
                     keyword: row.get(6)?,
+                    cohort_hint: row.get(7)?,
                 })
             })
             .map_err(|e| e.to_string())?;
 
         let mut list = Vec::new();
         for r in rows {
-            if let Ok(item) = r {
-                list.push(item);
-            }
+            list.push(r.map_err(|e| e.to_string())?);
         }
         Ok(list)
     }
@@ -204,51 +227,56 @@ impl JobDb {
         Ok(())
     }
 
-    /// 记录一次待投岗位投递失败（fail_count + 1）：
-    /// - 失败次数 < max_failures 时继续保留在 pending 队列中，返回 (当前失败次数, false)
-    /// - 达到 max_failures（默认 3 次）时自动删除该异常岗位，返回 (当前失败次数, true)
-    pub fn record_delivery_failure(
-        &self,
-        platform: &str,
-        url: &str,
-        max_failures: i64,
-    ) -> Result<(i64, bool), String> {
-        let key = dedup_key(url);
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute(
-            "UPDATE jobs SET fail_count = fail_count + 1 WHERE platform = ?1 AND job_key = ?2 AND status = 'pending'",
-            params![platform, key],
-        )
-        .map_err(|e| e.to_string())?;
-
-        let new_count: i64 = conn
-            .query_row(
-                "SELECT fail_count FROM jobs WHERE platform = ?1 AND job_key = ?2 AND status = 'pending'",
-                params![platform, key],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-
-        if new_count >= max_failures.max(1) {
-            conn.execute(
-                "DELETE FROM jobs WHERE platform = ?1 AND job_key = ?2 AND status = 'pending'",
-                params![platform, key],
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok((new_count, true));
-        }
-
-        Ok((new_count, false))
+    pub fn rules(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut q = conn.prepare("SELECT word FROM company_rules ORDER BY rowid").map_err(|e| e.to_string())?;
+        q.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
     }
 
-    /// 统计指定平台的 (待投递数, 历史已投递总数, 今日已投递数)
+    pub fn set_rules(&self, words: &[String]) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM company_rules", []).map_err(|e| e.to_string())?;
+        for word in words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
+            tx.execute("INSERT OR IGNORE INTO company_rules(word) VALUES (?)", [word])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn change_bucket(&self, platform: &str, ids: &[i64], action: &str) -> Result<usize, String> {
+        let condition = match action {
+            "hold" => "bucket = 'pending'",
+            "restore" => "bucket IN ('held','closed','review','contacted','cohort')",
+            "remove" => "bucket IN ('pending','held','closed','review','contacted','cohort')",
+            _ => return Err("未知操作".into()),
+        };
+        let op = match action {
+            "hold" => "UPDATE jobs SET status='held'",
+            "restore" => "UPDATE jobs SET status='pending',fail_count=0",
+            _ => "DELETE FROM jobs",
+        };
+        self.conn.lock().map_err(|e| e.to_string())?.execute(
+            &format!("{op} WHERE id IN (SELECT id FROM queue WHERE platform=?1 AND {condition}
+                       AND id IN (SELECT value FROM json_each(?2)))"),
+            params![platform, serde_json::json!(ids).to_string()]).map_err(|e| e.to_string())
+    }
+
+    pub fn set_aside(&self, platform: &str, url: &str, status: &str) -> Result<(), String> {
+        self.conn.lock().map_err(|e| e.to_string())?.execute(
+            "UPDATE jobs SET status=?1 WHERE platform=?2 AND job_key=?3 AND status='pending'",
+            params![status, platform, dedup_key(url)]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn count_stats(&self, platform: &str) -> (usize, usize, usize) {
         let Ok(conn) = self.conn.lock() else {
             return (0, 0, 0);
         };
         let pending: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM jobs WHERE platform = ?1 AND status = 'pending'",
+                "SELECT COUNT(*) FROM queue WHERE platform = ?1 AND bucket = 'pending'",
                 params![platform],
                 |r| r.get(0),
             )
@@ -275,22 +303,26 @@ impl JobDb {
         )
     }
 
-    /// 列出指定平台所有待投递岗位（含自增 id，供前端“待投岗位”页面分组展示与删除）
-    pub fn list_pending_rows(&self, platform: &str) -> Result<Vec<PendingJobRow>, String> {
+    pub fn list_pending_rows(&self, platform: &str) -> Result<Vec<JobRow>, String> {
+        self.list_job_rows(platform, false)
+    }
+
+    /// 历史仅用于展示，选取投递和批量编辑仍按原始 bucket 限制。
+    pub fn list_job_rows(&self, platform: &str, include_history: bool) -> Result<Vec<JobRow>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, url, title, company, salary, city_code, keyword, collected_at, fail_count
-                 FROM jobs
-                 WHERE platform = ?1 AND status = 'pending'
+                "SELECT id, url, title, company, salary, city_code, keyword, collected_at, fail_count, bucket, area, cohort_hint, delivered_at
+                 FROM queue
+                 WHERE platform = ?1 AND (?2 OR status != 'delivered')
                  ORDER BY city_code ASC, keyword ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
 
         let rows = stmt
-            .query_map(params![platform], |row| {
+            .query_map(params![platform, include_history], |row| {
                 let raw_salary: String = row.get(4)?;
-                Ok(PendingJobRow {
+                Ok(JobRow {
                     id: row.get(0)?,
                     url: row.get(1)?,
                     title: row.get(2)?,
@@ -300,63 +332,22 @@ impl JobDb {
                     keyword: row.get(6)?,
                     collected_at: row.get(7)?,
                     fail_count: row.get(8)?,
+                    bucket: row.get(9)?,
+                    area: row.get(10)?,
+                    cohort_hint: row.get(11)?,
+                    delivered_at: row.get(12)?,
                 })
             })
             .map_err(|e| e.to_string())?;
 
         let mut list = Vec::new();
         for r in rows {
-            if let Ok(item) = r {
-                list.push(item);
-            }
+            list.push(r.map_err(|e| e.to_string())?);
         }
         Ok(list)
     }
 
-    /// 按城市删除待投岗位（不影响已投递历史去重记录）
-    pub fn delete_pending_by_city(&self, platform: &str, city_code: &str) -> Result<usize, String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute(
-            "DELETE FROM jobs WHERE platform = ?1 AND status = 'pending' AND city_code = ?2",
-            params![platform, city_code],
-        )
-        .map_err(|e| e.to_string())
-    }
-
-    /// 按关键词删除待投岗位（若传入 city_code 则仅删该城市下的该关键词；否则删全部城市下的该关键词）
-    pub fn delete_pending_by_keyword(
-        &self,
-        platform: &str,
-        city_code: Option<&str>,
-        keyword: &str,
-    ) -> Result<usize, String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        if let Some(cc) = city_code {
-            conn.execute(
-                "DELETE FROM jobs WHERE platform = ?1 AND status = 'pending' AND city_code = ?2 AND keyword = ?3",
-                params![platform, cc, keyword],
-            )
-            .map_err(|e| e.to_string())
-        } else {
-            conn.execute(
-                "DELETE FROM jobs WHERE platform = ?1 AND status = 'pending' AND keyword = ?2",
-                params![platform, keyword],
-            )
-            .map_err(|e| e.to_string())
-        }
-    }
-
-    /// 按单条 id 删除待投岗位
-    pub fn delete_pending_by_id(&self, platform: &str, id: i64) -> Result<usize, String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute(
-            "DELETE FROM jobs WHERE platform = ?1 AND status = 'pending' AND id = ?2",
-            params![platform, id],
-        )
-        .map_err(|e| e.to_string())
-    }
-
-    /// 清空指定平台已投递记录（保留待投递队列）
+    /// 清除当前平台的已投递历史及去重记录
     pub fn clear_delivered(&self, platform: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         conn.execute(
@@ -408,6 +399,7 @@ mod tests {
         let item = JobItem {
             url: "https://www.zhipin.com/job_detail/abc.html?lid=123".to_string(),
             title: "Agent开发".to_string(),
+            cohort_hint: String::new(),
             company: "测试公司".to_string(),
             salary: "\u{e032}\u{e036}-\u{e034}\u{e031}K".to_string(),
             area: "上海".to_string(),
@@ -420,44 +412,69 @@ mod tests {
         // 相同 URL（不同 query 参数）自动去重，新增 0 条
         let mut dup = item.clone();
         dup.url = "https://www.zhipin.com/job_detail/abc.html?lid=999".to_string();
-        assert_eq!(db.insert_collected_jobs(PLATFORM_BOSS, &[dup]).unwrap(), 0);
+        assert_eq!(db.insert_collected_jobs(PLATFORM_BOSS, &[dup.clone()]).unwrap(), 0);
 
         // 薪资乱码自动解码
-        let pending = db.list_pending_jobs(PLATFORM_BOSS).unwrap();
+        let pending = db.selected_jobs(PLATFORM_BOSS, &[1]).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].salary, "15-30K");
+
+        // 同一岗位跨分组命中，更新届别信息但保留首次分组和暂缓状态。
+        db.change_bucket(PLATFORM_BOSS, &[1], "hold").unwrap();
+        let repeated=JobItem{keyword:"新关键词".into(),city_code:"100010000".into(),
+            cohort_hint:"27届".into(), ..dup.clone()};
+        assert_eq!(db.insert_collected_jobs(PLATFORM_BOSS,&[repeated]).unwrap(),0);
+        let held=db.list_job_rows(PLATFORM_BOSS,true).unwrap();
+        assert_eq!(held.len(),1);
+        assert_eq!(held[0].bucket,"held");
+        assert_eq!(held[0].city_code,item.city_code);
+        assert_eq!(held[0].keyword,item.keyword);
+        assert_eq!(held[0].cohort_hint,"27届");
+        db.change_bucket(PLATFORM_BOSS, &[1], "restore").unwrap();
 
         // 标记已投递后，再次采集同岗位依然被去重
         db.mark_delivered(PLATFORM_BOSS, &item.url).unwrap();
         assert_eq!(db.count_stats(PLATFORM_BOSS), (0, 1, 1));
         assert_eq!(db.insert_collected_jobs(PLATFORM_BOSS, &[item.clone()]).unwrap(), 0);
 
+        // 历史在请求时可见，但不能通过队列操作再次投递、恢复或单独删除。
+        assert!(db.list_pending_rows(PLATFORM_BOSS).unwrap().is_empty());
+        let history = db.list_job_rows(PLATFORM_BOSS, true).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].bucket, "delivered");
+        assert!(history[0].delivered_at.is_some());
+        let sent_id = history[0].id;
+        for action in ["hold", "restore", "remove"] {
+            assert_eq!(db.change_bucket(PLATFORM_BOSS, &[sent_id], action).unwrap(), 0);
+        }
+        assert!(db.selected_jobs(PLATFORM_BOSS, &[sent_id]).unwrap().is_empty());
+        assert_eq!(db.count_stats(PLATFORM_BOSS), (0, 1, 1));
+
         // 其他招聘平台独立命名空间不冲突
         assert_eq!(db.insert_collected_jobs("zhilian", &[item]).unwrap(), 1);
         assert_eq!(db.count_stats("zhilian"), (1, 0, 0));
 
         // 按城市与关键词删除待投岗位测试
-        assert_eq!(db.delete_pending_by_keyword("zhilian", Some("101020100"), "agent开发").unwrap(), 1);
+        assert_eq!(db.change_bucket("zhilian", &[db.list_pending_rows("zhilian").unwrap()[0].id], "remove").unwrap(), 1);
         assert_eq!(db.count_stats("zhilian"), (0, 0, 0));
 
-        // 连续 3 次投递失败自动删除测试
-        let fail_item = JobItem {
-            url: "https://www.liepin.com/job/999.shtml".to_string(),
-            title: "异常测试岗".to_string(),
-            company: "测试公司".to_string(),
-            salary: "20-30k".to_string(),
-            area: "南京".to_string(),
-            city_code: "060020".to_string(),
-            keyword: "AI".to_string(),
-        };
-        assert_eq!(db.insert_collected_jobs("liepin", &[fail_item.clone()]).unwrap(), 1);
-        assert_eq!(db.record_delivery_failure("liepin", &fail_item.url, 3).unwrap(), (1, false));
-        assert_eq!(db.count_stats("liepin").0, 1);
-        assert_eq!(db.record_delivery_failure("liepin", &fail_item.url, 3).unwrap(), (2, false));
-        assert_eq!(db.count_stats("liepin").0, 1);
-        assert_eq!(db.record_delivery_failure("liepin", &fail_item.url, 3).unwrap(), (3, true));
+        db.set_rules(&["测试".into()]).unwrap();
+        db.insert_collected_jobs("liepin", &[dup.clone()]).unwrap();
+        let id = db.list_pending_rows("liepin").unwrap()[0].id;
+        assert!(db.selected_jobs("liepin", &[id]).unwrap().is_empty());
+        db.set_rules(&[]).unwrap();
+        assert_eq!(db.selected_jobs("liepin", &[id]).unwrap().len(), 1);
+        assert!(db.selected_jobs("boss", &[id]).unwrap().is_empty());
+        assert!(db.selected_jobs("liepin", &[]).unwrap().is_empty());
+        db.change_bucket("liepin", &[id], "hold").unwrap();
         assert_eq!(db.count_stats("liepin").0, 0);
-
+        for bucket in ["closed", "review", "contacted"] {
+            db.change_bucket("liepin", &[id], "restore").unwrap();
+            db.set_aside("liepin", &dup.url, bucket).unwrap();
+            assert_eq!(db.count_stats("liepin"), (0,0,0));
+            assert_eq!(db.list_pending_rows("liepin").unwrap()[0].bucket, bucket);
+        }
+        drop(db);
         let _ = std::fs::remove_file(&tmp);
     }
 }
